@@ -10,6 +10,7 @@ install(PROGRAMS
   scripts/admittance_node.py
   scripts/admittance_gui.py
   scripts/admittance_sim.py
+  scripts/admittance_sim_joint.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

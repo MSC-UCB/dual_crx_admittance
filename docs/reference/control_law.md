@@ -4,6 +4,20 @@ Six-vectors are `[x, y, z, rx, ry, rz]` in the control point's own axes; M, D, K
 diagonal. Code: [law.py](../../src/dual_crx_admittance/law.py),
 [arm.py](../../src/dual_crx_admittance/arm.py), [frames.py](../../src/dual_crx_admittance/frames.py).
 
+Two laws share the force input, M, D, K, the limits and the stability bound. Each arm
+uses one, fixed at start (`law`):
+
+| | `cartesian` (default) | `joint` |
+| --- | --- | --- |
+| State | SE(3) offset `T_Δ`, `Δv` | Joint offset `Δq`, `Δq̇` |
+| Command | `IK(x_ref · T_Δ)` | `q_ref + Δq` (no IK) |
+| Reference | Pose (`pose_reference`) | Joints (`joint_reference`) |
+| Near a singularity | IK or joint-speed fault | Keeps working; weak directions get stiffer |
+| Compliance in normal poses | Exact | Within about 6 % at `ε = 0.02` (see below) |
+| Axis locking | Yes | No: all six axes |
+
+Sections up to "Joint targets" describe the `cartesian` law; "Joint law" the other.
+
 ## Model
 
 The arm takes positions only, so the law turns force into motion (admittance):
@@ -66,6 +80,55 @@ T_Δ ← T_Δ · exp(Δv·h)
 - Joint-limit wall: if the target is within 1° of a URDF limit, or its brake distance
   (with the interpolator's own limits and timeout) would cross that margin, the last
   target is held, Δv = 0 and the offset absorbs the reference motion.
+
+## Joint law
+
+Same M, D, K (Cartesian, control-point axes), mapped to the joints with the control-point
+Jacobian J (control-point axes, at the command at the start of each cycle):
+
+```text
+q_cmd = q_ref + Δq,   q̇_cmd = q̇_ref + Δq̇
+e     = log(FK(q_ref)⁻¹ · FK(q_cmd))                      same e as the cartesian law
+M_q   = JᵀMJ + M_0,   D_q = JᵀDJ + D_0
+M_q·Δq̈ + D_q·Δq̇ + Jᵀ·sat(K·e, F_sat) + ε·sat(k_r·Δq, τ_r) = Jᵀ·F_ext
+M_0 = ε·m_r·I,  D_0 = ε·d_r·I    m_r, d_r, k_r, τ_r: mean rotation M, D, K, F_sat
+```
+
+- ε (`joint_regularization`, default 0.02, range 0.005–0.5) keeps M_q, D_q positive
+  definite where J loses rank. Its share in a direction with transmission σ is `ε/σ²`.
+  M_0 : D_0 : K_0 follows the rotation gains, so time constants and damping ratios
+  barely change; the regularization only adds mass, damping and stiffness, so the
+  contact bound below is not lowered.
+- With K = 0 the joint spring is 0 too: the arm stays where it is released.
+- Integration: every substep is linearly implicit, stable for any positive gains:
+  `(M_q + h·D_q + h²·g·K_t)·Δq̇⁺ = M_q·Δq̇ + h·g·(Jᵀ(F_ext − sat(K·e)) − ε·sat(k_r·Δq))`,
+  K_t = the unsaturated spring components; then `Δq ← Δq + h·Δq̇`, `e ← e + J·h·Δq̇`.
+- Limits: the cartesian law's speed and acceleration limits on `J·Δq̇`, plus 0.5 rad/s and
+  2 rad/s² per joint. Exceeding one scales the whole velocity (or its change), keeping
+  the direction.
+- `q̇_cmd` and the steps of `q_cmd` agree exactly.
+- J is held for the cycle; `J̇` terms are neglected (well below the deadband at the
+  speed limits). The law is a local approximation: large motions are not passivity-
+  or globally-stability-guaranteed.
+- Joint-limit wall: as for the cartesian law; `Δq` absorbs the reference motion.
+- `sigma_min = √(λ_min(JᵀDJ) / d_r)` measures the weakest direction. It is about 0.35 at
+  `[0, 10, −20, 0, −60, 0]°` and goes to 0 at singularities, e.g. J5 = 0 (wrist). Below `√ε` the
+  state reports a warning.
+
+Offline comparison (`admittance_sim_joint.py`, default gains, ε = 0.02):
+
+| Case | Result |
+| --- | --- |
+| 3 s push at the pose above, K = 0 / 1000 | Path within 6 % / 3 % of the cartesian law |
+| Contact bound, D = 100 / 300, T = 0.14 s | 765 / 2600 N/m (cartesian 727 / 2620) |
+| J5 = −2° or exactly singular, push along the weakest direction | Keeps working, peak q̇ ≤ 0.08 rad/s; the cartesian law faults (IK) |
+| Time per cycle | 0.24 ms (cartesian 0.34 ms) |
+
+Hardware (left arm, 2026-12-14): hand guiding like the cartesian law; pushed through
+J5 = 0 without a fault once the oscillation check moved to joint torques (the flange
+wrench is FANUC's J⁻ᵀ·τ estimate and grows ∝ 1/σ near a singularity, Jᵀ·W does not).
+Rotation inertia 2 kg·m² works with K > 0 (80 N·m/rad, D 20); without K it shakes
+about twice as much as 3 kg·m² / D 60, below the oscillation check.
 
 ## Stability
 

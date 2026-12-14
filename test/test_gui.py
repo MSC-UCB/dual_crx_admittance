@@ -45,13 +45,15 @@ def test_client_reaches_the_node_services_and_parameters(description):
         rclpy.shutdown()
 
 
-def arm_status(state='Disabled'):
+def arm_status(state='Disabled', law='cartesian'):
     row = [1.] * 6
-    return dict(state=state, mode=None, control_frame='left_tcp', error='', warnings=['near limiter'],
+    return dict(state=state, mode=None, law=law, control_frame='left_tcp', error='', warnings=['near limiter'],
+                joint_regularization=.02, target_joint_regularization=.02, delta_q=None, sigma_min=None,
                 axes=[True] * 6, mass=row, damping=row, stiffness=[0.] * 6, spring_force_limit=row,
                 target_mass=[20.] * 6, target_damping=[100.] * 6, target_stiffness=[0.] * 6,
                 target_spring_force_limit=[12.] * 6, wrench=None, effective=None, velocity=[0.] * 6,
-                offset=None, wrench_age=None, pose_age=None, reference_age=None)
+                offset=None, wrench_age=None, pose_age=None, reference_age=None,
+                tare=[.5, 0., 0., 0., .1, 0.], tare_on_enable=True)
 
 
 @display
@@ -89,9 +91,21 @@ def test_window_shows_status_and_sends_requests():
         assert sent[-1] == ('left', {'axes': [True] * 5 + [False]})
         window.buttons['left'][0].invoke()
         assert sent[-1] == ('left', True)
+        assert 'joint_regularization' not in sent[-3][1]        # cartesian law: ε not sent
         window.entries['left']['mass'][0].set('abc')
         window.apply_gains('left')
         assert 'numbers' in node.read()[1]['left']
+        # Joint law: the state shows it and Apply also sends ε.
+        node.receive_state(String(data=json.dumps(dict(
+            blocked='', reference_error='', limiter='ARMED', force_threshold=20., control_rate_hz=100.,
+            arms={'left': arm_status('Enabled', 'joint') | dict(delta_q=[0.] * 6, sigma_min=.3)}))))
+        window.refresh()
+        assert 'joint law' in window.labels['left']['state'].get()
+        assert 'sigma_min' in window.labels['left']['values'].get()
+        window.load('left', force=True)
+        window.regularization['left'].set('0.05')
+        window.apply_gains('left')
+        assert sent[-1][1]['joint_regularization'] == .05
     finally:
         window.close()
         node.destroy_node()

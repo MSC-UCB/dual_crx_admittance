@@ -1,12 +1,14 @@
 # dual_crx_admittance
 
 Cartesian admittance control for the two CRX arms. Push a control point (default
-`left_tcp` / `right_tcp`) and it moves like a mass–damper–spring. With an upstream pose
-reference it follows the reference and yields to contact.
+`left_tcp` / `right_tcp`) and it moves like a mass–damper–spring. With an upstream
+reference it follows the reference and yields to contact. Two laws with the same
+Cartesian M, D, K: `cartesian` (pose reference, IK) and `joint` (joint reference, no IK,
+works near singularities); chosen at launch with `law:=`.
 
 ```text
 upstream (teleoperation, policy)
-   │  /crx5ia/admittance/pose_reference        optional; without it: hand guiding
+   │  /crx5ia/admittance/pose_reference or joint_reference   optional; without it: hand guiding
    ▼
 admittance node (100 Hz)  ◄── flange wrench, joint states
    │  /crx5ia/joint_targets
@@ -21,8 +23,13 @@ belong to `dual_crx_control` and the controller.
 
 - **Not a safety function.** Protection stays with the E-stop, the controller's DCS
   contact stop and `dual_crx_control`'s motion gate and 20 N collision limiter.
-- **Tested only briefly on the left arm** (2026-12-13, hand guiding). Start with one arm,
-  one axis and translation damping 300–500 N·s/m.
+- **Tested on the left arm only** (hand guiding: `cartesian` 2026-12-13, `joint` 2026-12-14,
+  including through the wrist singularity). Start a new setup with one arm and large
+  damping (translation 300–500 N·s/m).
+- **Hands off when enabling.** Each enable takes the resting wrench as the force bias and
+  refuses above 5 N / 1 N·m. Disable and enable again to clear a bias that builds up.
+- **Let go before disabling.** A disabled arm holds its position; a hand still pushing
+  then trips the controller's contact stop, which needs a stack relaunch.
 - Too little virtual mass or inertia makes the tool buzz at about 10 Hz. The node faults
   on it, but let go and disable if it happens.
 - The force is the controller's **estimate** from joint torques, not a sensor. Fast free
@@ -60,6 +67,6 @@ Build: `colcon build --symlink-install --packages-select dual_crx_admittance`
 
 | Doc | Content |
 | --- | --- |
-| [docs/usage/admittance_control.md](docs/usage/admittance_control.md) | Enabling, tuning, axes, pose reference, faults, recording, stability limits |
-| [docs/reference/control_law.md](docs/reference/control_law.md) | The admittance law and its formulas |
+| [docs/usage/admittance_control.md](docs/usage/admittance_control.md) | Choosing the law, enabling, tuning, axes, references, faults, recording, stability limits |
+| [docs/reference/control_law.md](docs/reference/control_law.md) | Both laws and their formulas |
 | [docs/reference/code_layout_and_tests.md](docs/reference/code_layout_and_tests.md) | Modules, tests, offline simulation |

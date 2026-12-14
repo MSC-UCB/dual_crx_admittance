@@ -48,7 +48,8 @@ def make_node(description, tmp_path, monkeypatch):
         for client in node.target_clients.values():
             client.publish = lambda commands, velocities=None: node.sent.append((commands, velocities))
         nodes.append(node)
-        feed(node)
+        for _ in range(25):                      # samples for the tare at enable
+            feed(node)
         return node
     monkeypatch.setenv('DUAL_CRX_ADMITTANCE_RUNS_DIR', str(tmp_path))
     try:
@@ -249,3 +250,78 @@ def test_reference_pose_moves_the_command(make_node):
         node.receive_reference(make_pose_reference({'left': pose}, {'left': 'left_tcp'}))
         cycle(node)
     np.testing.assert_allclose(arm.model.fk(arm.command_q)[:3, 3], pose[:3, 3], atol=1e-6)
+
+
+# ----- joint law -----------------------------------------------------------------------
+from dual_crx_admittance.reference import make_joint_reference  # noqa: E402
+
+JOINT_LEFT = {'active_arms': ['left'], 'left.law': 'joint'}
+
+
+def test_law_parameter_is_read_only_and_validated(make_node):
+    node = make_node(**JOINT_LEFT)
+    assert node.arms['left'].law == 'joint'
+    assert json.loads(json.dumps(node.status(time.monotonic())))['arms']['left']['law'] == 'joint'
+    assert not node.set_parameters([Parameter('left.law', value='cartesian')])[0].successful
+    assert node.arms['left'].law == 'joint'
+    with pytest.raises(ValueError, match='law'):
+        make_node(**{'left.law': 'impedance'})
+
+
+def test_joint_regularization_parameter(make_node):
+    node = make_node(**JOINT_LEFT)
+    assert node.set_parameters([Parameter('left.joint_regularization', value=.1)])[0].successful
+    assert node.arms['left'].target_gains.regularization == .1
+    result = node.set_parameters([Parameter('left.joint_regularization', value=1.)])[0]
+    assert not result.successful and 'joint_regularization' in result.reason
+    # Changing another gain keeps ε.
+    assert node.set_parameters([Parameter('left.damping', value=[200.] * 3 + [20.] * 3)])[0].successful
+    assert node.arms['left'].target_gains.regularization == .1
+
+
+def test_joint_law_follows_the_joint_reference(make_node):
+    node = make_node(**JOINT_LEFT)
+    arm, q = node.arms['left'], HOME['left'].copy()
+    node.receive_joint_reference(make_joint_reference({'left': q}))
+    assert enable(node, 'left').message == 'enabled (reference)'
+    for _ in range(10):
+        q = q + np.radians([.05, 0., .05, 0., .05, 0.])
+        node.receive_joint_reference(make_joint_reference({'left': q}))
+        cycle(node)
+    np.testing.assert_allclose(arm.command_q, q, atol=1e-12)
+    assert node.sent[-1][1] is None                    # positions-only reference
+
+
+def test_joint_law_hand_guiding_and_axis_rule(make_node):
+    node = make_node(**JOINT_LEFT)
+    assert enable(node, 'left').message == 'enabled (free)'
+    cycle(node, 20, forces={'left': (10., 0., 0.)})
+    assert node.sent[-1][1] is not None and np.any(node.arms['left'].delta_q)
+    left = node.status(time.monotonic())['arms']['left']
+    assert left['delta_q'] is not None and left['sigma_min'] > 0
+    enable(node, 'left', False)
+    assert node.set_parameters([Parameter('left.axes', value=[True] * 5 + [False])])[0].successful
+    assert 'six axes' in enable(node, 'left').message
+
+
+def test_reference_kinds_are_checked(make_node):
+    node = make_node(**JOINT_LEFT)
+    broken = make_joint_reference({'left': HOME['left']})
+    broken.points[0].accelerations = [0.] * 6
+    node.receive_joint_reference(broken)
+    assert 'joint reference rejected' in node.status(time.monotonic())['reference_error']
+    node.receive_reference(make_pose_reference({'left': node.arms['left'].actual_pose}, {'left': 'left_tcp'}))
+    warnings = node.status(time.monotonic())['arms']['left']['warnings']
+    assert any('pose reference ignored' in w for w in warnings)
+
+
+def test_recording_has_the_joint_law_columns(make_node, tmp_path):
+    node = make_node(record=True, **JOINT_LEFT)
+    enable(node, 'left')
+    cycle(node, 3)
+    node.recorder.flush()
+    run = next(tmp_path.glob('*_admittance'))
+    header, row = [line.split(',') for line in (run / 'admittance.csv').read_text().splitlines()[:2]]
+    values = dict(zip(header, row))
+    assert values['law'] == 'joint' and values['q_ref_J1'] != '' and values['delta_q_J6'] != ''
+    assert json.loads((run / 'run.json').read_text())['laws'] == {'left': 'joint'}

@@ -200,3 +200,134 @@ def test_gains_blend():
     mixed = a.blend(b, .25)
     np.testing.assert_allclose(mixed.mass[:3], [25.] * 3)
     assert not mixed.equals(a) and a.blend(b, 1.).equals(b)
+
+
+# ----- joint law ---------------------------------------------------------------------
+from dataclasses import replace  # noqa: E402
+
+from dual_crx_admittance.law import (  # noqa: E402
+    DEFAULT_REGULARIZATION, JOINT_ACCELERATION_LIMIT, JOINT_VELOCITY_LIMIT, SPEED_NORM_LIMIT,
+    integrate_joint, singular_value)
+
+# A well-conditioned, coupled Jacobian (twist = J·q̇), fixed for the linear tests.
+COUPLED = np.eye(6) + .2 * np.random.default_rng(7).standard_normal((6, 6))
+
+
+def run_joint(q, v, force, gains, jacobian, steps=500, dt=.01):
+    """Linear kinematics: e = J·Δq."""
+    for _ in range(steps):
+        q, v = integrate_joint(q, v, force, gains, jacobian, jacobian @ q, dt)
+    return q, v
+
+
+def tiny(gains):
+    return replace(gains, regularization=1e-6)
+
+
+def test_joint_law_with_identity_jacobian_matches_the_cartesian_law():
+    force = deadband(np.array([10., 0., 0., .2, 0., 0.]), DEFAULT_DEADBAND)
+    _, cartesian = run(np.eye(4), np.zeros(6), force)
+    _, joint = run_joint(np.zeros(6), np.zeros(6), force, tiny(GAINS), np.eye(6))
+    np.testing.assert_allclose(joint, cartesian, rtol=1e-4, atol=1e-9)
+
+
+def test_joint_law_steady_speed_is_the_weighted_least_squares_solution():
+    force = np.array([3., -2., 4., .1, .05, -.1])
+    _, velocity = run_joint(np.zeros(6), np.zeros(6), force, GAINS, COUPLED, steps=800)
+    m0, d0, _, _ = GAINS.joint_terms()
+    expected = np.linalg.solve(COUPLED.T @ np.diag(GAINS.damping) @ COUPLED + d0 * np.eye(6), COUPLED.T @ force)
+    np.testing.assert_allclose(velocity, expected, rtol=1e-6, atol=1e-10)
+
+
+def test_joint_law_release_stays_without_stiffness():
+    q, v = run_joint(np.zeros(6), np.zeros(6), np.array([5., 0., 0., 0., 0., .2]), GAINS, COUPLED)
+    q, v = run_joint(q, v, np.zeros(6), GAINS, COUPLED)
+    assert np.max(np.abs(v)) < 1e-10 and np.linalg.norm(q) > .05
+    settled, _ = run_joint(q, v, np.zeros(6), GAINS, COUPLED, steps=100)
+    np.testing.assert_allclose(settled, q, atol=1e-10)
+
+
+def test_joint_law_spring_offset_and_return():
+    gains = validate_gains(stiffness=[400.] * 3 + [10.] * 3, damping=[2 * math.sqrt(400. * 20.)] * 3 + [12.] * 3)
+    force = np.array([6., 0., -3., 0., .1, 0.])
+    q, v = run_joint(np.zeros(6), np.zeros(6), force, gains, COUPLED, steps=3000)
+    _, _, k_r, _ = gains.joint_terms()
+    stiffness = COUPLED.T @ np.diag(gains.stiffness) @ COUPLED + gains.regularization * k_r * np.eye(6)
+    np.testing.assert_allclose(q, np.linalg.solve(stiffness, COUPLED.T @ force), rtol=1e-4, atol=1e-9)
+    q, v = run_joint(q, v, np.zeros(6), gains, COUPLED, steps=3000)
+    np.testing.assert_allclose(q, np.zeros(6), atol=1e-6)
+
+
+def test_joint_law_spring_saturates_and_yields():
+    gains = validate_gains(stiffness=[1000.] * 3 + [0.] * 3, damping=[400.] * 3 + [10.] * 3)
+    q, _ = run_joint(np.zeros(6), np.zeros(6), np.array([20., 0., 0., 0., 0., 0.]), gains, np.eye(6), steps=1000)
+    assert q[0] > .1                                  # (20 - 12) N / 400 N s/m for ~10 s
+
+
+def test_joint_law_rank_deficient_jacobian_is_finite_and_bounded():
+    jacobian = COUPLED.copy()
+    jacobian[:, 4] = 0.                               # joint 5 moves nothing
+    q, v = run_joint(np.zeros(6), np.zeros(6), np.array([8., 8., 8., 1., 1., 1.]), GAINS, jacobian)
+    assert np.isfinite(q).all() and abs(v[4]) < 1e-12 and abs(q[4]) < 1e-12
+    assert np.max(np.abs(v)) <= JOINT_VELOCITY_LIMIT + 1e-12
+
+
+def test_joint_law_is_stable_at_the_rate_limit():
+    gains = validate_gains(damping=[MAX_RATE * 20.] * 3 + [MAX_RATE * 3.] * 3)
+    force = np.array([30., 0., 0., 0., 0., 0.])
+    previous, q, v = 0., np.zeros(6), np.zeros(6)
+    for _ in range(200):
+        q, v = integrate_joint(q, v, force, gains, COUPLED, COUPLED @ q, .01)
+        speed = (COUPLED @ v)[0]
+        assert speed >= previous - 1e-12            # monotonic rise, no ringing
+        previous = speed
+
+
+@pytest.mark.parametrize('scale', [1., .05])         # .05: small transmission -> joint limits bind
+def test_joint_law_limits_hold(scale):
+    jacobian = scale * COUPLED
+    q, v = np.zeros(6), np.zeros(6)
+    h = .01
+    for index in range(300):
+        old = v.copy()
+        force = np.array([500., -300., 200., 5., -8., 9.]) * (1 if index < 150 else -1)
+        q, v = integrate_joint(q, v, force, GAINS, jacobian, jacobian @ q, h)
+        twist, change = jacobian @ v, jacobian @ (v - old)
+        assert np.all(np.abs(twist) <= VELOCITY_LIMIT + 1e-12)
+        assert np.linalg.norm(twist[:3]) <= SPEED_NORM_LIMIT[0] + 1e-12
+        assert np.linalg.norm(twist[3:]) <= SPEED_NORM_LIMIT[1] + 1e-12
+        assert np.all(np.abs(v) <= JOINT_VELOCITY_LIMIT + 1e-12)
+        assert np.all(np.abs(change) <= ACCELERATION_LIMIT * h + 1e-12)
+        assert np.all(np.abs(v - old) <= JOINT_ACCELERATION_LIMIT * h + 1e-12)
+
+
+def test_joint_law_ramp_scales_force():
+    force = np.array([4., 0., 0., 0., 0., 0.])
+    _, full = integrate_joint(np.zeros(6), np.zeros(6), force, GAINS, np.eye(6), np.zeros(6), .01)
+    _, half = integrate_joint(np.zeros(6), np.zeros(6), force, GAINS, np.eye(6), np.zeros(6), .01, ramp=.5)
+    np.testing.assert_allclose(half, full / 2)
+
+
+@pytest.mark.parametrize('value', [0., .001, .6, math.nan, math.inf, 'a', None])
+def test_regularization_validated(value):
+    with pytest.raises(ValueError, match='joint_regularization'):
+        validate_gains(regularization=value)
+
+
+def test_regularization_default_blend_and_terms():
+    assert GAINS.regularization == DEFAULT_REGULARIZATION
+    other = validate_gains(regularization=.1)
+    assert not GAINS.equals(other)
+    assert GAINS.blend(other, .5).regularization == pytest.approx((DEFAULT_REGULARIZATION + .1) / 2)
+    m0, d0, k_r, tau_r = validate_gains(stiffness=[0.] * 3 + [6.] * 3).joint_terms()
+    eps = DEFAULT_REGULARIZATION
+    assert (m0, d0, k_r, tau_r) == pytest.approx((eps * 3., eps * 30., 6., 1.))
+
+
+def test_singular_value():
+    assert singular_value(np.eye(6), GAINS) == pytest.approx(1.)
+    jacobian = np.eye(6)
+    jacobian[:, 5] = 0.
+    assert singular_value(jacobian, GAINS) == pytest.approx(0., abs=1e-7)
+    with pytest.raises(ValueError, match='6x6'):
+        integrate_joint(np.zeros(6), np.zeros(6), np.zeros(6), GAINS, np.eye(5), np.zeros(6), .01)

@@ -1,14 +1,16 @@
-"""Cartesian admittance node: wrench + pose reference -> joint targets for dual_crx_control.
+"""Admittance node: wrench + reference -> joint targets for dual_crx_control.
 
 Interfaces (all absolute):
   in   /crx5ia/<side>/force_torque_sensor_broadcaster/wrench, /crx5ia/<side>/joint_states,
        /crx5ia/robot_description, /crx5ia/collision_force_limiter/state,
-       /crx5ia/interpolated_joint_commands, /crx5ia/admittance/pose_reference
+       /crx5ia/interpolated_joint_commands,
+       /crx5ia/admittance/pose_reference (cartesian law), /crx5ia/admittance/joint_reference (joint law)
   out  /crx5ia/joint_targets (q, plus q̇ unless the reference has positions only)
        /crx5ia/admittance/state (JSON in std_msgs/String, latched)
        /crx5ia/admittance/<side>/wrench_filtered, /crx5ia/admittance/<side>/offset_twist
   srv  /crx5ia/admittance/<side>/enable (std_srvs/SetBool)
-  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.axes (settable while running)
+  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.joint_regularization/.axes
+       (settable while running); <side>.law, <side>.control_frame, tare_on_enable (read-only)
 
 One executor thread runs every callback, so service calls, parameter changes and the
 control cycle never interleave.
@@ -30,7 +32,7 @@ from geometry_msgs.msg import TwistStamped, WrenchStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
-from trajectory_msgs.msg import MultiDOFJointTrajectory
+from trajectory_msgs.msg import JointTrajectory, MultiDOFJointTrajectory
 
 from dual_crx_control.interpolation.client import JointTargetClient
 from dual_crx_control.robot.joint_config import (
@@ -38,20 +40,22 @@ from dual_crx_control.robot.joint_config import (
     LIMITER_STATE_TOPIC, ROBOT_DESCRIPTION_TOPIC, SIDES, arm_topic, declare_active_arms,
     ordered_feedback)
 
-from dual_crx_admittance.arm import FAULT, ArmAdmittance
+from dual_crx_admittance.arm import CARTESIAN, FAULT, LAWS, ArmAdmittance
 from dual_crx_admittance.law import (
-    DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_MASS, DEFAULT_SPRING_FORCE_LIMIT,
-    DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains)
-from dual_crx_admittance.reference import parse_pose_reference
+    DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_MASS, DEFAULT_REGULARIZATION,
+    DEFAULT_SPRING_FORCE_LIMIT, DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains)
+from dual_crx_admittance.reference import parse_joint_reference, parse_pose_reference
 
 NAMESPACE, NODE_NAME = '/crx5ia', 'admittance'
 PREFIX = f'{NAMESPACE}/{NODE_NAME}'
 REFERENCE_TOPIC = f'{PREFIX}/pose_reference'
+JOINT_REFERENCE_TOPIC = f'{PREFIX}/joint_reference'
 STATE_TOPIC = f'{PREFIX}/state'
 LIMITER_NODE = f'{NAMESPACE}/collision_force_limiter'
 GAIN_KEYS = ('mass', 'damping', 'stiffness', 'spring_force_limit')
 GAIN_DEFAULTS = dict(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT_STIFFNESS,
                      spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT)
+REGULARIZATION_KEY = 'joint_regularization'
 INTERPOLATOR_PARAMETERS = ('method', 'input_rate_hz', 'acceleration_limit_fraction',
                            'jerk_limit_fraction', 'ruckig_target_timeout')
 GRAPH_CHECK_SEC, STATE_PERIOD_SEC, PARAMETER_TIMEOUT_SEC = .5, .1, 2.
@@ -81,12 +85,18 @@ class AdmittanceNode(Node):
         deadband = self.declare_parameter('deadband', list(DEFAULT_DEADBAND), read_only).value
         filter_hz = float(self.declare_parameter('filter_hz', DEFAULT_FILTER_HZ, read_only).value)
         self.record = bool(self.declare_parameter('record', False, read_only).value)
+        self.tare_on_enable = bool(self.declare_parameter('tare_on_enable', True, read_only).value)
         self.arms = {}
         for side in self.active_arms:
             frame = self.declare_parameter(f'{side}.control_frame', f'{side}_tcp', read_only).value
-            arm = ArmAdmittance(side, frame, deadband, filter_hz, 1. / self.control_rate)
+            law = self.declare_parameter(f'{side}.law', CARTESIAN, read_only).value
+            if law not in LAWS:
+                raise ValueError(f'{side}.law must be one of {list(LAWS)}, got {law!r}')
+            arm = ArmAdmittance(side, frame, deadband, filter_hz, 1. / self.control_rate, law, self.tare_on_enable)
             values = {key: self.declare_parameter(f'{side}.{key}', list(default)).value
                       for key, default in GAIN_DEFAULTS.items()}
+            values['regularization'] = self.declare_parameter(
+                f'{side}.{REGULARIZATION_KEY}', DEFAULT_REGULARIZATION).value
             arm.apply_gains(validate_gains(**values))
             arm.axes = self.axes_mask(self.declare_parameter(f'{side}.axes', [True] * 6).value)
             self.arms[side] = arm
@@ -122,6 +132,7 @@ class AdmittanceNode(Node):
         self.create_subscription(String, LIMITER_STATE_TOPIC, self.limiter, latched)
         self.create_subscription(JointState, INTERPOLATED_COMMANDS_TOPIC, self.receive_interpolated, 10)
         self.create_subscription(MultiDOFJointTrajectory, REFERENCE_TOPIC, self.receive_reference, 10)
+        self.create_subscription(JointTrajectory, JOINT_REFERENCE_TOPIC, self.receive_joint_reference, 10)
         self.state_publisher = self.create_publisher(String, STATE_TOPIC, latched)
         self.parameter_clients = {
             'interpolator': self.create_client(GetParameters, f'{INTERPOLATION_NODE}/get_parameters'),
@@ -130,7 +141,8 @@ class AdmittanceNode(Node):
         self.timer = self.create_timer(1. / self.control_rate, self.cycle,
                                        clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(
-            f'Admittance for {list(self.active_arms)} at {self.control_rate:g} Hz; control points '
+            f'Admittance for {list(self.active_arms)} at {self.control_rate:g} Hz; laws '
+            f'{ {s: a.law for s, a in self.arms.items()} }; control points '
             f'{ {s: a.control_frame for s, a in self.arms.items()} }. Enable with '
             f'{admittance_topic("<side>", "enable")}.')
         self.publish_state(time.monotonic())
@@ -148,7 +160,8 @@ class AdmittanceNode(Node):
         directory = new_run_dir('admittance')
         self.recorder = Recorder(directory, dict(
             active_arms=list(self.active_arms), control_rate_hz=self.control_rate,
-            deadband=list(deadband), filter_hz=filter_hz,
+            deadband=list(deadband), filter_hz=filter_hz, tare_on_enable=self.tare_on_enable,
+            laws={s: a.law for s, a in self.arms.items()},
             control_frames={s: a.control_frame for s, a in self.arms.items()}))
         self.create_timer(1., self.recorder.flush, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(f'Recording to {directory}')
@@ -195,6 +208,18 @@ class AdmittanceNode(Node):
         for side, (pose, twist) in parsed.items():
             self.arms[side].reference(pose, twist, now)
 
+    def receive_joint_reference(self, message):
+        now = time.monotonic()
+        try:
+            parsed = parse_joint_reference(message, self.active_arms)
+        except ValueError as exc:
+            self.reference_error = f'joint reference rejected: {exc}'
+            self.get_logger().warning(self.reference_error, throttle_duration_sec=2.)
+            return
+        self.reference_error = ''
+        for side, (q, qdot) in parsed.items():
+            self.arms[side].joint_reference(q, qdot, now)
+
     def configure(self, message):
         if self.model_error or message.data == self.description:
             return
@@ -222,16 +247,17 @@ class AdmittanceNode(Node):
         updates = {}
         for parameter in parameters:
             side, _, key = parameter.name.partition('.')
-            if side in self.arms and (key in GAIN_KEYS or key == 'axes'):
+            if side in self.arms and (key in GAIN_KEYS or key in ('axes', REGULARIZATION_KEY)):
                 updates.setdefault(side, {})[key] = parameter.value
         accepted = {}
         try:
             for side, values in updates.items():
                 arm = self.arms[side]
                 gains = None
-                if any(key in GAIN_KEYS for key in values):
+                if any(key in GAIN_KEYS or key == REGULARIZATION_KEY for key in values):
                     current = dict(zip(GAIN_KEYS, arm.target_gains.as_tuple()))
                     current.update({k: v for k, v in values.items() if k in GAIN_KEYS})
+                    current['regularization'] = values.get(REGULARIZATION_KEY, arm.target_gains.regularization)
                     gains = validate_gains(**current)
                     self.check_spring_limit(gains)
                 axes = self.axes_mask(values['axes']) if 'axes' in values else None
@@ -243,7 +269,8 @@ class AdmittanceNode(Node):
             if gains is not None:
                 arm.apply_gains(gains)
                 self.get_logger().info(f'{side}: accepted M={gains.mass.tolist()} D={gains.damping.tolist()} '
-                                       f'K={gains.stiffness.tolist()} F_sat={gains.spring_force_limit.tolist()}')
+                                       f'K={gains.stiffness.tolist()} F_sat={gains.spring_force_limit.tolist()} '
+                                       f'eps={gains.regularization:g}')
             if axes is not None and not np.array_equal(axes, arm.axes):
                 arm.select_axes(axes)
                 self.get_logger().info(f'{side}: axes {axes.tolist()}; arm disabled, enable again')
@@ -360,10 +387,9 @@ class AdmittanceNode(Node):
         if proposals:
             self.publish_targets(proposals)
             for side, candidate in proposals.items():
-                reference = self.arms[side].current_reference(now)[0]
                 self.arms[side].commit(candidate)
                 if self.recorder is not None:
-                    self.recorder.row(now, self.arms[side], candidate, reference)
+                    self.recorder.row(now, self.arms[side], candidate)
         self.report_faults()
         self.publish_diagnostics()
         if now >= self.next_state_publish:
