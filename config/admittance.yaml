@@ -1,0 +1,24 @@
+# Admittance node defaults. Axes and gains are in the control point's own axes:
+# [x, y, z, rx, ry, rz]; translation in N, m; rotation in N·m, rad.
+# mass/damping/stiffness/spring_force_limit/axes can be changed while running
+# (ros2 param set, or the GUI); the others need a restart.
+/**/admittance:
+  ros__parameters:
+    control_rate_hz: 100.0          # must equal the control launch's input_rate_hz
+    filter_hz: 6.0                  # second-order Butterworth low-pass on the wrench
+    deadband: [1.5, 1.5, 1.5, 0.06, 0.06, 0.06]
+    record: false                   # true: runs/<time>_admittance/admittance.csv
+    left:
+      control_frame: left_tcp
+      mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+      damping: [100.0, 100.0, 100.0, 30.0, 30.0, 30.0]
+      stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]     # 0: hand guiding (no spring)
+      spring_force_limit: [12.0, 12.0, 12.0, 1.0, 1.0, 1.0]
+      axes: [true, true, true, true, true, true]
+    right:
+      control_frame: right_tcp
+      mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
+      damping: [100.0, 100.0, 100.0, 30.0, 30.0, 30.0]
+      stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+      spring_force_limit: [12.0, 12.0, 12.0, 1.0, 1.0, 1.0]
+      axes: [true, true, true, true, true, true]

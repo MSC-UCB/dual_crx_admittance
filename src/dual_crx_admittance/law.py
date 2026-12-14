@@ -1,0 +1,214 @@
+"""Admittance law M·Δv̇ + D·Δv + sat(K·log(T_Δ), F_sat) = F_ext, integrated on SE(3).
+
+No ROS. All six-vectors are [x, y, z, rx, ry, rz] in the control point's own axes,
+SI units (N, N·m, m, rad). See docs/reference/control_law.md.
+"""
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from dual_crx_admittance.frames import se3_exp, se3_log
+
+DEFAULT_MASS = (20., 20., 20., 3., 3., 3.)                  # kg, kg·m²
+DEFAULT_DAMPING = (100., 100., 100., 30., 30., 30.)          # N·s/m, N·m·s/rad
+DEFAULT_STIFFNESS = (0.,) * 6                                # N/m, N·m/rad
+DEFAULT_SPRING_FORCE_LIMIT = (12., 12., 12., 1., 1., 1.)     # N, N·m
+DEFAULT_DEADBAND = (1.5, 1.5, 1.5, .06, .06, .06)            # N, N·m
+DEFAULT_FILTER_HZ = 6.                                       # second-order Butterworth
+
+# Motion limits of the offset Δv. Fixed on purpose: change them in code, not at runtime.
+VELOCITY_LIMIT = np.array([.1, .1, .1, .5, .5, .5])          # m/s, rad/s per axis
+SPEED_NORM_LIMIT = (.1, .5)                                  # |v|, |w|
+ACCELERATION_LIMIT = np.array([.25, .25, .25, 1., 1., 1.])   # m/s², rad/s²
+
+DT_MAX_SEC = .05
+EULER_RATIO_LIMIT = .25          # h · max(D/M, sqrt(K/M)) per substep
+MAX_SUBSTEPS = 20
+MAX_RATE = MAX_SUBSTEPS * EULER_RATIO_LIMIT / DT_MAX_SEC     # 100 1/s
+
+
+def six(values, label):
+    values = np.asarray(values, dtype=float)
+    if values.shape != (6,) or not np.isfinite(values).all():
+        raise ValueError(f'{label} must contain six finite values')
+    return values
+
+
+@dataclass(frozen=True)
+class Gains:
+    mass: np.ndarray
+    damping: np.ndarray
+    stiffness: np.ndarray
+    spring_force_limit: np.ndarray
+
+    def rate(self):
+        """Fastest mode per axis [1/s]: the explicit integration budget."""
+        return np.maximum(self.damping / self.mass, np.sqrt(self.stiffness / self.mass))
+
+    def blend(self, target, weight):
+        mix = lambda a, b: (1. - weight) * a + weight * b
+        return Gains(mix(self.mass, target.mass), mix(self.damping, target.damping),
+                     mix(self.stiffness, target.stiffness),
+                     mix(self.spring_force_limit, target.spring_force_limit))
+
+    def equals(self, other):
+        return all(np.array_equal(a, b) for a, b in zip(self.as_tuple(), other.as_tuple()))
+
+    def as_tuple(self):
+        return self.mass, self.damping, self.stiffness, self.spring_force_limit
+
+
+def validate_gains(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT_STIFFNESS,
+                   spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT):
+    mass, damping = six(mass, 'mass'), six(damping, 'damping')
+    stiffness, limit = six(stiffness, 'stiffness'), six(spring_force_limit, 'spring_force_limit')
+    if np.any(mass <= 0) or np.any(damping <= 0):
+        raise ValueError('mass and damping must be positive')
+    if np.any(stiffness < 0):
+        raise ValueError('stiffness must be zero or positive')
+    if np.any(limit <= 0):
+        raise ValueError('spring_force_limit must be positive')
+    gains = Gains(mass.copy(), damping.copy(), stiffness.copy(), limit.copy())
+    if np.max(gains.rate()) > MAX_RATE:
+        raise ValueError(f'D/M or sqrt(K/M) above {MAX_RATE:g} 1/s exceeds the integration '
+                         'budget; increase M or reduce D/K')
+    return gains
+
+
+def deadband(values, width):
+    values = np.asarray(values, dtype=float)
+    return np.sign(values) * np.maximum(np.abs(values) - width, 0.)
+
+
+class LowPass:
+    """Second-order Butterworth low-pass on a six-vector, exact for the actual sample interval.
+
+    Each step holds the sample over the interval (zero-order hold), so irregular
+    arrival times do not change the cutoff. A gap longer than `max_gap` (or the first
+    sample) restarts at the sample.
+    """
+
+    def __init__(self, cutoff_hz, max_gap):
+        if not math.isfinite(cutoff_hz) or cutoff_hz <= 0:
+            raise ValueError('filter cutoff must be positive')
+        self.cutoff, self.max_gap = float(cutoff_hz), float(max_gap)
+        self.value, self.rate, self.at = None, None, -math.inf
+
+    def reset(self, value, at):
+        self.value, self.at = np.array(value, dtype=float), at
+        self.rate = np.zeros_like(self.value)
+
+    def __call__(self, sample, at):
+        dt = at - self.at
+        if self.value is None or not 0 < dt <= self.max_gap:
+            self.reset(sample, at)
+            return self.value.copy()
+        # ÿ + √2·ω·ẏ + ω²·y = ω²·u with u constant over dt: poles −σ ± jσ, σ = ω/√2.
+        omega = 2. * math.pi * self.cutoff
+        sigma = omega / math.sqrt(2.)
+        decay, c, s = math.exp(-sigma * dt), math.cos(sigma * dt), math.sin(sigma * dt)
+        error = self.value - np.asarray(sample, dtype=float)
+        value = sample + decay * ((c + s) * error + s / sigma * self.rate)
+        self.rate = decay * (-omega * omega / sigma * s * error + (c - s) * self.rate)
+        self.value, self.at = np.asarray(value, dtype=float), at
+        return self.value.copy()
+
+
+class OscillationDetector:
+    """Detects a sustained fast oscillation of a six-vector (the raw wrench).
+
+    Each component is band-passed (first-order high-pass `highpass_hz`, first-order
+    low-pass `lowpass_hz`), which removes hand pushes and the sample-to-sample jitter
+    of the force estimate. A swing is a move from beyond −threshold to beyond
+    +threshold or back. `count` swings of one component within `window` seconds is
+    an oscillation.
+    """
+
+    def __init__(self, threshold, highpass_hz=3., lowpass_hz=15., window=2., count=24, max_gap=.1):
+        self.threshold = six(threshold, 'oscillation threshold')
+        if (np.any(self.threshold <= 0) or not 0 < highpass_hz < lowpass_hz or window <= 0 or count < 2):
+            raise ValueError('invalid oscillation detector settings')
+        self.highpass, self.lowpass = float(highpass_hz), float(lowpass_hz)
+        self.window, self.count, self.max_gap = float(window), int(count), max_gap
+        self.reset()
+
+    def reset(self):
+        self.slow, self.band, self.at = None, np.zeros(6), -math.inf
+        self.side = np.zeros(6, dtype=int)
+        self.swings = [[] for _ in range(6)]
+
+    def __call__(self, sample, at):
+        """Feed one sample; returns (component index, frequency [Hz]) or None."""
+        sample = np.asarray(sample, dtype=float)
+        dt = at - self.at
+        if self.slow is None or not 0 < dt <= self.max_gap:
+            self.reset()
+            self.slow, self.at = sample.copy(), at
+            return None
+        self.slow = self.slow - math.expm1(-2. * math.pi * self.highpass * dt) * (sample - self.slow)
+        self.band = self.band - math.expm1(-2. * math.pi * self.lowpass * dt) * (sample - self.slow - self.band)
+        self.at = at
+        found = None
+        for i in np.flatnonzero(np.abs(self.band) > self.threshold):
+            side = 1 if self.band[i] > 0 else -1
+            if side == -self.side[i]:
+                self.swings[i].append(at)
+            self.side[i] = side
+        for i, times in enumerate(self.swings):
+            while times and at - times[0] > self.window:
+                times.pop(0)
+            if len(times) >= self.count and found is None:
+                found = (i, (len(times) - 1) / (2. * (times[-1] - times[0])))
+        return found
+
+
+def spring_force(offset, gains):
+    """sat(K · log(T_Δ), F_sat), per component."""
+    if not np.any(gains.stiffness):
+        return np.zeros(6)
+    limit = gains.spring_force_limit
+    return np.clip(gains.stiffness * se3_log(offset), -limit, limit)
+
+
+def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None):
+    """Advance (T_Δ, Δv) by dt with bounded semi-implicit Euler substeps.
+
+    Disabled axes get no force, no spring force and no velocity. `ramp` (0..1) scales
+    the external and spring force after enable.
+    """
+    if not math.isfinite(dt) or not 0 < dt <= DT_MAX_SEC:
+        raise ValueError('invalid integration dt')
+    count = max(1, math.ceil(dt * float(np.max(gains.rate())) / EULER_RATIO_LIMIT))
+    if count > MAX_SUBSTEPS:
+        raise ValueError('integration substep budget exceeded')
+    mask = np.ones(6, dtype=bool) if axes is None else np.asarray(axes, dtype=bool)
+    if mask.shape != (6,):
+        raise ValueError('expected six axis selections')
+    h, offset, velocity = dt / count, np.array(offset, dtype=float), np.array(velocity, dtype=float)
+    wrench = np.where(mask, wrench, 0.)
+    velocity[~mask] = 0.
+    with np.errstate(over='raise', invalid='raise', divide='raise'):
+        for _ in range(count):
+            spring = np.where(mask, spring_force(offset, gains), 0.)
+            acceleration = np.clip((ramp * (wrench - spring) - gains.damping * velocity) / gains.mass,
+                                   -ACCELERATION_LIMIT, ACCELERATION_LIMIT)
+            goal = np.clip(velocity + acceleration * h, -VELOCITY_LIMIT, VELOCITY_LIMIT)
+            for start, cap in zip((0, 3), SPEED_NORM_LIMIT):
+                block = slice(start, start + 3)
+                goal[block] *= min(1., cap / max(np.linalg.norm(goal[block]), 1e-15))
+                delta = goal[block] - velocity[block]
+                # After the norm projection, re-limit acceleration along the feasible segment.
+                scale = min(1., float(np.min(ACCELERATION_LIMIT[block] * h /
+                                             np.maximum(np.abs(delta), 1e-15))))
+                velocity[block] += scale * delta
+            velocity[~mask] = 0.
+            offset = offset @ se3_exp(velocity * h)
+    if not np.isfinite(offset).all() or not np.isfinite(velocity).all():
+        raise ValueError('nonfinite integration result')
+    return offset, velocity
+
+
+def smoothstep(u):
+    u = min(max(u, 0.), 1.)
+    return u * u * (3. - 2. * u)

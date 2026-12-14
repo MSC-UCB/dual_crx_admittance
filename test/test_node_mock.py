@@ -1,0 +1,178 @@
+"""Opt-in end-to-end test against the dual_crx_control mock stack (ADMITTANCE_ROS_MOCK=1).
+
+Starts dual_arm.launch.py (mock, Ruckig, 100 Hz, collision limiter on) with the limiter's
+wrench remapped to synthetic test topics, and runs the admittance node in-process on
+the same topics. Never run on a real robot's domain.
+"""
+from contextlib import contextmanager
+import os
+import signal
+import subprocess
+import time
+
+import numpy as np
+import pytest
+import rclpy
+from geometry_msgs.msg import WrenchStamped
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from std_srvs.srv import SetBool
+from trajectory_msgs.msg import JointTrajectory
+
+from dual_crx_control.robot.joint_config import JOINT_NAMES, JOINT_TARGETS_TOPIC, SIDES, arm_topic
+
+from dual_crx_admittance.frames import inverse, se3_log
+from dual_crx_admittance.node import AdmittanceNode, REFERENCE_TOPIC, admittance_topic
+from dual_crx_admittance.reference import make_pose_reference
+
+pytestmark = pytest.mark.skipif(os.environ.get('ADMITTANCE_ROS_MOCK') != '1',
+                                reason='opt-in mock stack test (ADMITTANCE_ROS_MOCK=1)')
+DOMAIN = 193
+WRENCH = '/admittance_test/{}/wrench'
+
+
+@contextmanager
+def stack(tmp_path):
+    wrapper = tmp_path / 'admittance_test.launch.py'
+    wrapper.write_text('''
+from launch import LaunchDescription
+from launch.actions import GroupAction, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import SetRemap
+from ament_index_python.packages import get_package_share_directory
+
+def generate_launch_description():
+    remaps = [SetRemap(src=f'collision_force_limiter:/crx5ia/{side}/force_torque_sensor_broadcaster/wrench',
+                       dst=f'/admittance_test/{side}/wrench') for side in ('left', 'right')]
+    include = IncludeLaunchDescription(PythonLaunchDescriptionSource(
+        get_package_share_directory('dual_crx_control') + '/launch/dual_arm.launch.py'))
+    return LaunchDescription([GroupAction([*remaps, include])])
+''')
+    log_path = tmp_path / 'stack.log'
+    environment = dict(os.environ, ROS_DOMAIN_ID=str(DOMAIN), ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
+    with log_path.open('w') as log:
+        process = subprocess.Popen(['ros2', 'launch', str(wrapper), 'mock:=true', 'rviz:=false'],
+                                   env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    rclpy.init(domain_id=DOMAIN)
+    try:
+        yield process, log_path
+    finally:
+        rclpy.shutdown()
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=15.)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5.)
+
+
+def test_mock_hand_guiding_reference_and_limiter(tmp_path):
+    with stack(tmp_path) as (process, log):
+        remaps = []
+        for side in SIDES:
+            remaps += ['-r', f'{arm_topic(side, "force_torque_sensor_broadcaster/wrench")}:={WRENCH.format(side)}']
+        node = AdmittanceNode(cli_args=['--ros-args', *remaps], use_global_arguments=False)
+        probe = Node('admittance_mock_probe')
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        executor.add_node(probe)
+        targets = []
+        probe.create_subscription(JointTrajectory, JOINT_TARGETS_TOPIC, lambda m: targets.append(m), 100)
+        publishers = {s: probe.create_publisher(WrenchStamped, WRENCH.format(s), 1) for s in SIDES}
+        control = {s: np.zeros(6) for s in SIDES}       # wanted wrench at each control point
+
+        def publish_wrenches():
+            for side, publisher in publishers.items():
+                arm, message = node.arms[side], WrenchStamped()
+                message.header.frame_id = arm.flange_frame
+                force = arm.flange_rotation @ control[side][:3]
+                torque = arm.flange_rotation @ control[side][3:] + np.cross(arm.flange_offset, force)
+                message.wrench.force.x, message.wrench.force.y, message.wrench.force.z = map(float, force)
+                message.wrench.torque.x, message.wrench.torque.y, message.wrench.torque.z = map(float, torque)
+                publisher.publish(message)
+        probe.create_timer(.008, publish_wrenches)
+        clients = {s: probe.create_client(SetBool, admittance_topic(s, 'enable')) for s in SIDES}
+        reference_publisher = probe.create_publisher(type(make_pose_reference({}, {})), REFERENCE_TOPIC, 10)
+        stream = {}                                      # left reference (pose, world twist) at 100 Hz
+
+        def publish_reference():
+            if stream:
+                frames = {'left': node.arms['left'].control_frame}
+                reference_publisher.publish(make_pose_reference({'left': stream['pose']}, frames,
+                                                                {'left': stream['twist']}))
+        probe.create_timer(.01, publish_reference)
+
+        def spin(duration):
+            until = time.monotonic() + duration
+            while time.monotonic() < until:
+                executor.spin_once(timeout_sec=.002)
+
+        def wait(predicate, timeout=30.):
+            deadline = time.monotonic() + timeout
+            while not predicate() and time.monotonic() < deadline:
+                executor.spin_once(timeout_sec=.002)
+            assert predicate(), (node.status(time.monotonic()), log.read_text()[-3000:])
+
+        def call(side, value):
+            future = clients[side].call_async(SetBool.Request(data=value))
+            wait(future.done, 5.)
+            return future.result()
+
+        def settled():
+            return all(a.joint_velocity is not None and np.max(np.abs(a.joint_velocity)) < .02
+                       for a in node.arms.values())
+
+        try:
+            wait(lambda: not node.blocked() and all(not a.readiness(time.monotonic()) for a in node.arms.values())
+                 and node.interpolator is not None and node.force_threshold == 20.)
+            assert node.interpolator['method'] == 'ruckig' and node.interpolator['input_rate_hz'] == 100.
+            assert not targets
+            start = {s: a.actual_pose.copy() for s, a in node.arms.items()}
+            assert all(call(s, True).success for s in SIDES)
+            wait(lambda: all(a.state == 'Enabled' for a in node.arms.values()))
+            # Hand guiding: push along each control point's own z.
+            control['left'][2], control['right'][2] = 6., -6.
+            spin(.8)
+            control['left'][:], control['right'][:] = 0., 0.
+            for side, sign in (('left', 1.), ('right', -1.)):
+                motion = se3_log(inverse(start[side]) @ node.arms[side].actual_pose)
+                assert sign * motion[2] > .01, motion
+                assert np.max(np.abs(motion[[0, 1, 3, 4, 5]])) < .05 * abs(motion[2]), motion
+            assert any(len(m.joint_names) == 12 and m.points[0].velocities for m in targets)
+            # Disable left: only right targets follow.
+            assert call('left', False).success
+            spin(.1)
+            since = len(targets)
+            spin(.1)
+            assert targets[since:] and all(m.joint_names == JOINT_NAMES['right'] for m in targets[since:])
+            assert call('right', False).success
+            wait(settled)
+            # Reference mode on the left arm: follow a 2 cm, 2 cm/s move along world x.
+            arm = node.arms['left']
+            start_pose = arm.actual_pose.copy()
+            stream.update(pose=start_pose.copy(), twist=np.zeros(6))
+            spin(.05)
+            assert call('left', True).message == 'enabled (reference)'
+            began = time.monotonic()
+            while (elapsed := time.monotonic() - began) < 1.:      # 2 cm/s along world x for 1 s
+                pose = start_pose.copy()
+                pose[0, 3] += .02 * elapsed
+                stream.update(pose=pose, twist=np.array([.02, 0., 0., 0., 0., 0.]))
+                executor.spin_once(timeout_sec=.002)
+            final = start_pose.copy()
+            final[0, 3] += .02
+            stream.update(pose=final, twist=np.zeros(6))
+            spin(.5)
+            assert arm.active and arm.mode == 'reference', node.status(time.monotonic())['arms']['left']
+            assert np.linalg.norm(arm.actual_pose[:3, 3] - final[:3, 3]) < .002
+            # Collision limiter trip (> 20 N on a flange axis) stops both arms.
+            control['right'][:3] = node.arms['right'].flange_rotation.T @ np.array([21., 0., 0.])
+            wait(lambda: node.limiter_state == 'TRIPPED')
+            assert all(not a.active for a in node.arms.values())
+            assert process.poll() is None
+        finally:
+            executor.shutdown()
+            node.shutdown()
+            node.destroy_node()
+            probe.destroy_node()

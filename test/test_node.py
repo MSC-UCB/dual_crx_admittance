@@ -1,0 +1,251 @@
+"""Node logic in-process (no control stack): services, parameters, grouping, chain checks."""
+import json
+import math
+import time
+
+import numpy as np
+import pytest
+import rclpy
+from conftest import HOME
+from geometry_msgs.msg import WrenchStamped
+from rclpy.parameter import Parameter
+from sensor_msgs.msg import JointState
+from std_msgs.msg import String
+from std_srvs.srv import SetBool
+
+from dual_crx_control.robot.joint_config import JOINT_NAMES, SIDES
+
+from dual_crx_admittance.frames import se3_exp
+from dual_crx_admittance.node import AdmittanceNode
+from dual_crx_admittance.reference import make_pose_reference
+
+
+def joint_state(side, q):
+    return JointState(name=JOINT_NAMES[side], position=list(map(float, q)), velocity=[0.] * 6)
+
+
+def wrench(side, force=(0., 0., 0.)):
+    message = WrenchStamped()
+    message.header.frame_id = f'{side}_fanuc_flange'
+    message.wrench.force.x, message.wrench.force.y, message.wrench.force.z = map(float, force)
+    return message
+
+
+@pytest.fixture
+def make_node(description, tmp_path, monkeypatch):
+    nodes = []
+    rclpy.init(domain_id=191)
+
+    def make(**parameters):
+        node = AdmittanceNode(parameter_overrides=[Parameter(k, value=v) for k, v in parameters.items()])
+        node.timer.cancel()
+        node.configure(String(data=description))
+        node.limiter_state, node.chain_error, node.next_graph_check = 'ARMED', '', math.inf
+        node.force_threshold = 20.
+        for arm in node.arms.values():
+            arm.force_threshold = 20.
+        node.sent = []
+        for client in node.target_clients.values():
+            client.publish = lambda commands, velocities=None: node.sent.append((commands, velocities))
+        nodes.append(node)
+        feed(node)
+        return node
+    monkeypatch.setenv('DUAL_CRX_ADMITTANCE_RUNS_DIR', str(tmp_path))
+    try:
+        yield make
+    finally:
+        for node in nodes:
+            node.shutdown()
+            node.destroy_node()
+        rclpy.shutdown()
+
+
+def feed(node, forces=None):
+    for side, arm in node.arms.items():
+        q = HOME[side] if arm.command_q is None else arm.command_q
+        node.receive_feedback(side, joint_state(side, q))
+        node.receive_wrench(side, wrench(side, (forces or {}).get(side, (0., 0., 0.))))
+
+
+def cycle(node, count=1, forces=None):
+    for _ in range(count):
+        time.sleep(.01)
+        feed(node, forces)
+        node.cycle()
+
+
+def enable(node, side, value=True):
+    return node.enable_service(side, SetBool.Request(data=value), SetBool.Response())
+
+
+def test_enable_both_publishes_one_message_with_velocities(make_node):
+    node = make_node()
+    assert enable(node, 'left').success and enable(node, 'right').success
+    cycle(node)
+    commands, velocities = node.sent[-1]
+    assert set(commands) == set(SIDES) and set(velocities) == set(SIDES)
+    np.testing.assert_allclose(commands['left'], HOME['left'])
+
+
+def test_mixed_output_levels_are_sent_separately(make_node):
+    node = make_node()
+    right = node.arms['right']
+    node.receive_reference(make_pose_reference({'right': right.actual_pose}, {'right': 'right_tcp'}))
+    assert enable(node, 'left').message == 'enabled (free)'
+    assert enable(node, 'right').message == 'enabled (reference)'
+    node.receive_reference(make_pose_reference({'right': right.actual_pose}, {'right': 'right_tcp'}))
+    cycle(node)
+    by_arm = {tuple(c): v for c, v in node.sent[-2:]}
+    assert by_arm[('left',)] is not None and by_arm[('right',)] is None
+
+
+def test_enable_refused_while_blocked(make_node):
+    node = make_node()
+    node.limiter_state = 'WARMUP'
+    response = enable(node, 'left')
+    assert not response.success and 'WARMUP' in response.message
+    node.limiter_state, node.chain_error = 'ARMED', 'another joint-target publisher is active'
+    assert 'another' in enable(node, 'left').message
+
+
+def test_limiter_trip_faults_both_and_needs_explicit_enable(make_node):
+    node = make_node()
+    enable(node, 'left'), enable(node, 'right')
+    cycle(node)
+    count = len(node.sent)
+    node.limiter(String(data='TRIPPED'))
+    cycle(node)
+    assert all(a.state == 'Fault' for a in node.arms.values()) and len(node.sent) == count
+    node.limiter(String(data='ARMED'))
+    cycle(node)
+    assert len(node.sent) == count
+
+
+def test_faults_from_any_callback_are_logged_once(make_node):
+    node = make_node()
+    logged = []
+    node.get_logger().error = logged.append
+    enable(node, 'left')
+    cycle(node, 3)
+    assert not logged
+    node.arms['left'].stop('force oscillation: test', fault=True)   # as raised inside the wrench callback
+    node.cycle(), node.cycle()
+    assert logged == ['left: fault: force oscillation: test']
+    enable(node, 'left')
+    cycle(node, 2)
+    node.limiter(String(data='TRIPPED'))
+    cycle(node, 2)
+    assert len(logged) == 2 and 'TRIPPED' in logged[1]
+
+
+def test_ik_failure_isolates_one_arm(make_node):
+    node = make_node()
+    enable(node, 'left'), enable(node, 'right')
+    cycle(node)
+
+    def fail(*_):
+        raise ValueError('test IK failure')
+    node.arms['left'].solver.solve = fail
+    cycle(node)
+    assert node.arms['left'].state == 'Fault' and node.arms['right'].active
+    assert set(node.sent[-1][0]) == {'right'}
+
+
+def test_gain_parameters_validated_and_applied(make_node):
+    node = make_node()
+    result = node.set_parameters([Parameter('left.damping', value=[200.] * 3 + [20.] * 3)])[0]
+    assert result.successful
+    np.testing.assert_allclose(node.arms['left'].target_gains.damping[:3], [200.] * 3)
+    np.testing.assert_allclose(node.arms['left'].gains.damping[:3], [200.] * 3)   # disabled: at once
+    for name, value, match in [('left.mass', [-1.] * 6, 'positive'),
+                               ('left.spring_force_limit', [25.] * 3 + [1.] * 3, 'collision limiter'),
+                               ('left.damping', [1e4] * 6, 'budget')]:
+        result = node.set_parameters([Parameter(name, value=value)])[0]
+        assert not result.successful and match in result.reason
+    np.testing.assert_allclose(node.arms['left'].target_gains.damping[:3], [200.] * 3)
+    assert node.get_parameter('left.damping').value[0] == 200.
+
+
+def test_axes_parameter_disables_only_that_arm(make_node):
+    node = make_node()
+    enable(node, 'left'), enable(node, 'right')
+    cycle(node)
+    assert node.set_parameters([Parameter('left.axes', value=[True] + [False] * 5)])[0].successful
+    assert node.arms['left'].state == 'Disabled' and node.arms['right'].active
+    assert not node.set_parameters([Parameter('left.axes', value=[True] * 5)])[0].successful
+
+
+def test_reference_errors_are_reported(make_node):
+    node = make_node()
+    message = make_pose_reference({'left': np.eye(4)}, {'left': 'left_tcp'})
+    message.header.frame_id = 'base'
+    node.receive_reference(message)
+    assert 'frame_id' in node.status(time.monotonic())['reference_error']
+
+
+def test_interpolator_deviation_faults(make_node):
+    node = make_node()
+    enable(node, 'left')
+    cycle(node, 2)
+    q = node.arms['left'].command_q.copy()
+    q[0] += math.radians(5.)
+    message = JointState(name=JOINT_NAMES['left'], position=list(q))
+    node.receive_interpolated(message)
+    time.sleep(.12)
+    node.receive_interpolated(message)
+    assert node.arms['left'].state == 'Fault'
+
+
+@pytest.mark.parametrize('info,match', [
+    (dict(method='quintic', input_rate_hz=100.), 'ruckig'),
+    (dict(method='ruckig', input_rate_hz=50.), 'input_rate_hz'),
+])
+def test_chain_checks_the_interpolator_configuration(make_node, info, match):
+    node = make_node()
+    node.target_clients[tuple(SIDES)].available = lambda: True
+    node.count_publishers = lambda topic: 1
+    node.request_parameters = lambda now: None
+    node.interpolator = info
+    node.check_chain(time.monotonic())
+    assert match in node.chain_error
+    node.interpolator = dict(method='ruckig', input_rate_hz=100.)
+    node.check_chain(time.monotonic())
+    assert node.chain_error == ''
+    node.count_publishers = lambda topic: 5
+    node.check_chain(time.monotonic())
+    assert 'another joint-target publisher' in node.chain_error
+
+
+def test_state_and_diagnostics(make_node):
+    node = make_node(active_arms=['left'])
+    assert set(node.arms) == {'left'}
+    enable(node, 'left')
+    cycle(node, 3, forces={'left': (5., 0., 0.)})
+    status = json.loads(json.dumps(node.status(time.monotonic())))
+    left = status['arms']['left']
+    assert left['state'] == 'Enabling' and left['mode'] == 'free' and left['wrench'] is not None
+    assert status['blocked'] == ''
+
+
+def test_recording_writes_one_row_per_arm_and_cycle(make_node, tmp_path):
+    node = make_node(record=True)
+    enable(node, 'left')
+    cycle(node, 5)
+    node.recorder.flush()
+    run = next(tmp_path.glob('*_admittance'))
+    rows = (run / 'admittance.csv').read_text().splitlines()
+    assert len(rows) == 1 + 5 and rows[1].split(',')[1] == 'left'
+    assert json.loads((run / 'run.json').read_text())['control_frames']['left'] == 'left_tcp'
+
+
+def test_reference_pose_moves_the_command(make_node):
+    node = make_node(active_arms=['left'])
+    arm = node.arms['left']
+    pose = arm.actual_pose.copy()
+    node.receive_reference(make_pose_reference({'left': pose}, {'left': 'left_tcp'}))
+    enable(node, 'left')
+    for _ in range(10):
+        pose = pose @ se3_exp([0., 0., .001, 0., 0., 0.])
+        node.receive_reference(make_pose_reference({'left': pose}, {'left': 'left_tcp'}))
+        cycle(node)
+    np.testing.assert_allclose(arm.model.fk(arm.command_q)[:3, 3], pose[:3, 3], atol=1e-6)

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+install/
+log/
+
+# Run artifacts: recordings, simulations, plots (runs/<YYYYmmdd_HHMMSS>_<label>/)
+runs/
