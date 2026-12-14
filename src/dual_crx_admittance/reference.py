@@ -1,12 +1,17 @@
-"""Parse the Cartesian pose reference (trajectory_msgs/MultiDOFJointTrajectory).
+"""Parse the references: Cartesian pose (MultiDOFJointTrajectory) and joints (JointTrajectory).
 
-Contract (one message per control period, both arms in one message when both move):
+One message per control period, both arms in one message when both move.
+
+Pose reference (cartesian law):
 - header.frame_id == 'world'; header.stamp = send time (informational).
 - joint_names: the control-point link of each arm (e.g. left_tcp, right_tcp).
 - exactly one point; transforms required (control-point pose in world);
   velocities optional (linear velocity of the control-point origin and angular
   velocity, world axes; exact derivatives of the upstream trajectory);
   accelerations must be empty.
+
+Joint reference (joint law): the /crx5ia/joint_targets contract without
+accelerations; see parse_joint_reference.
 """
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -87,5 +92,56 @@ def make_pose_reference(poses, control_frames, twists=None, stamp=None):
             twist.linear.x, twist.linear.y, twist.linear.z = map(float, value[:3])
             twist.angular.x, twist.angular.y, twist.angular.z = map(float, value[3:])
             point.velocities.append(twist)
+    message.points.append(point)
+    return message
+
+
+def parse_joint_reference(message, active_arms):
+    """Joint reference (trajectory_msgs/JointTrajectory) -> {side: (q, q̇ or None)}.
+
+    Same contract as dual_crx_control's /crx5ia/joint_targets: exactly one point;
+    joint_names hold complete J1..J6 of one or both active arms (any order);
+    positions required; velocities optional (exact derivatives of the upstream
+    trajectory); accelerations and effort empty. Raises ValueError otherwise.
+    """
+    from dual_crx_control.robot.joint_config import JOINT_NAMES
+    if len(message.points) != 1:
+        raise ValueError(f'expected exactly one point, got {len(message.points)}')
+    names = list(message.joint_names)
+    if len(set(names)) != len(names):
+        raise ValueError('joint_names must be unique')
+    arms = tuple(s for s in active_arms if set(JOINT_NAMES[s]).issubset(names))
+    if not arms or set(names) != {n for s in arms for n in JOINT_NAMES[s]}:
+        raise ValueError(f'joint_names must be complete J1..J6 of {list(active_arms)} (one or both)')
+    point = message.points[0]
+    if len(point.accelerations) or len(point.effort):
+        raise ValueError('accelerations and effort are not supported')
+
+    def ordered(values, label):
+        if len(values) != len(names):
+            raise ValueError(f'{label} must match joint_names')
+        values = np.asarray(values, dtype=float)
+        if not np.isfinite(values).all():
+            raise ValueError(f'{label} must be finite')
+        by_name = dict(zip(names, values))
+        return {s: np.array([by_name[n] for n in JOINT_NAMES[s]]) for s in arms}
+
+    positions = ordered(point.positions, 'positions')
+    velocities = ordered(point.velocities, 'velocities') if len(point.velocities) else None
+    return {s: (positions[s], None if velocities is None else velocities[s]) for s in arms}
+
+
+def make_joint_reference(positions, velocities=None, stamp=None):
+    """Build a joint reference: positions/velocities are {side: six values}. For senders and tests."""
+    from dual_crx_control.robot.joint_config import JOINT_NAMES
+    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+    message, point = JointTrajectory(), JointTrajectoryPoint()
+    if stamp is not None:
+        message.header.stamp = stamp
+    for side, q in positions.items():
+        message.joint_names.extend(JOINT_NAMES[side])
+        point.positions.extend(float(v) for v in q)
+        if velocities is not None:
+            point.velocities.extend(float(v) for v in velocities[side])
     message.points.append(point)
     return message

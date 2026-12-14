@@ -1,15 +1,18 @@
 # Admittance node defaults. Axes and gains are in the control point's own axes:
 # [x, y, z, rx, ry, rz]; translation in N, m; rotation in N·m, rad.
-# mass/damping/stiffness/spring_force_limit/axes can be changed while running
-# (ros2 param set, or the GUI); the others need a restart.
+# mass/damping/stiffness/spring_force_limit/joint_regularization/axes can be changed
+# while running (ros2 param set, or the GUI); the others (law, control_frame, ...) need a restart.
+# <side>.law (cartesian | joint) is set by the launch argument law:=, both arms.
 /**/admittance:
   ros__parameters:
     control_rate_hz: 100.0          # must equal the control launch's input_rate_hz
     filter_hz: 6.0                  # second-order Butterworth low-pass on the wrench
     deadband: [1.5, 1.5, 1.5, 0.06, 0.06, 0.06]
     record: false                   # true: runs/<time>_admittance/admittance.csv
+    tare_on_enable: true            # each enable takes the resting wrench as bias (refused above 5 N / 0.5 N·m)
     left:
       control_frame: left_tcp
+      joint_regularization: 0.02    # joint law only: M_0, D_0, K_0 = ε × mean rotation M, D, K
       mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
       damping: [100.0, 100.0, 100.0, 30.0, 30.0, 30.0]
       stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]     # 0: hand guiding (no spring)
@@ -17,6 +20,7 @@
       axes: [true, true, true, true, true, true]
     right:
       control_frame: right_tcp
+      joint_regularization: 0.02    # joint law only: M_0, D_0, K_0 = ε × mean rotation M, D, K
       mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
       damping: [100.0, 100.0, 100.0, 30.0, 30.0, 30.0]
       stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

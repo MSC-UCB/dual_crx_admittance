@@ -81,9 +81,10 @@ class AdmittanceWindow:
         from tkinter import ttk
         self.node, self.tk = node, tk
         self.root = tk.Tk()
-        self.root.title('Dual CRX — Cartesian admittance')
+        self.root.title('Dual CRX — admittance')
         self.closing = False
         self.labels, self.entries, self.axis_variables, self.buttons = {}, {}, {}, {}
+        self.regularization = {}
         ttk.Label(self.root, text='Stop other joint-target senders first. Axes are the control '
                   "point's own axes. Closing this window does not disable the arms.").grid(
             row=0, column=0, columnspan=2, padx=12, pady=8)
@@ -117,6 +118,10 @@ class AdmittanceWindow:
                 row=9, column=0, columnspan=2, pady=6)
             ttk.Button(panel, text='Load current', command=lambda s=side: self.load(s, force=True)).grid(
                 row=9, column=2, columnspan=2, pady=6)
+            # ε of the joint law; the law itself is fixed at node start.
+            self.regularization[side] = tk.StringVar(value='')
+            ttk.Label(panel, text='ε (joint law)').grid(row=9, column=4)
+            ttk.Entry(panel, textvariable=self.regularization[side], width=9).grid(row=9, column=5)
             ttk.Label(panel, justify='left', text=(
                 'x/y/z: M [kg], D [N s/m], K [N/m], F_sat [N]\n'
                 'rx/ry/rz: M [kg m²], D [N m s/rad], K [N m/rad], F_sat [N m]\n'
@@ -142,11 +147,15 @@ class AdmittanceWindow:
                 variable.set(f'{value:g}')
         for variable, value in zip(self.axis_variables[side], arm['axes']):
             variable.set(value)
+        self.regularization[side].set(f"{arm['target_joint_regularization']:g}")
         self.loaded.add(side)
 
     def apply_gains(self, side):
         try:
             values = {key: [float(v.get()) for v in self.entries[side][key]] for key, _ in GAIN_COLUMNS}
+            arm = self.arm_status(side)
+            if arm is not None and arm['law'] == 'joint':
+                values['joint_regularization'] = float(self.regularization[side].get())
         except ValueError:
             self.node.note(side, 'gains must be numbers')
             return
@@ -168,7 +177,7 @@ class AdmittanceWindow:
             self.load(side)
             blocked = status['blocked']
             labels['state'].set(f"{arm['state']}" + (f" ({arm['mode']})" if arm['mode'] else '') +
-                                f" — {arm['control_frame']}")
+                                f" — {arm['law']} law — {arm['control_frame']}")
             labels['message'].set('\n'.join(t for t in (messages[side], arm['error'] or blocked,
                                                         status['reference_error']) if t))
             labels['warnings'].set('\n'.join(arm['warnings']))
@@ -177,9 +186,13 @@ class AdmittanceWindow:
                 f"In use M: {row(arm['mass'])}\nIn use D: {row(arm['damping'])}\n"
                 f"In use K: {row(arm['stiffness'])}\n"
                 f"Wrench at control point [N, Nm]: {row(arm['wrench'])}\n"
+                f"Tare removed [N, Nm]: {row(arm.get('tare'))}\n"
                 f"Effective [N, Nm]: {row(arm['effective'])}\n"
                 f"Offset velocity [m/s, rad/s]: {row(arm['velocity'])}\n"
-                f"Offset [m, rad]: {row(arm['offset'])}")
+                f"Offset [m, rad]: {row(arm['offset'])}" +
+                (f"\nJoint offset Δq [rad]: {row(arm['delta_q'])}\n"
+                 f"ε in use: {arm['joint_regularization']:g}   sigma_min: {arm['sigma_min']}"
+                 if arm['law'] == 'joint' else ''))
         self.root.after(REFRESH_MS, self.refresh)
 
     def close(self):

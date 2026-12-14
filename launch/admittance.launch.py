@@ -2,6 +2,7 @@
 
     ros2 launch dual_crx_admittance admittance.launch.py
     ros2 launch dual_crx_admittance admittance.launch.py active_arms:="[left]" gui:=false record:=true
+    ros2 launch dual_crx_admittance admittance.launch.py law:=joint
 
 The control launch must run with method:=ruckig and input_rate_hz:=100.0 (its defaults)
 and the collision limiter on. Arms start disabled; enable from the GUI or with
@@ -24,11 +25,15 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('record', default_value='false', choices=['true', 'false'],
                               description="Write runs/<time>_admittance/admittance.csv"),
+        DeclareLaunchArgument('law', default_value='cartesian', choices=['cartesian', 'joint'],
+                              description='Admittance law of both arms (fixed until restart)'),
         Node(package='dual_crx_admittance', executable='admittance_node.py', name='admittance',
              namespace='crx5ia', output='screen',
              parameters=[config, {
                  'active_arms': ParameterValue(LaunchConfiguration('active_arms')),
-                 'record': ParameterValue(LaunchConfiguration('record'), value_type=bool)}]),
+                 'record': ParameterValue(LaunchConfiguration('record'), value_type=bool),
+                 'left.law': LaunchConfiguration('law'),
+                 'right.law': LaunchConfiguration('law')}]),
         Node(package='dual_crx_admittance', executable='admittance_gui.py', name='admittance_gui',
              namespace='crx5ia', output='screen', condition=IfCondition(LaunchConfiguration('gui'))),
     ])

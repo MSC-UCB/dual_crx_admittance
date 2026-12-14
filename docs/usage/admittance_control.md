@@ -6,7 +6,7 @@ How to run, tune and feed the admittance node. Formulas:
 ## Starting
 
 ```bash
-ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [gui:=false] [record:=true]
+ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [law:=joint] [gui:=false] [record:=true]
 ```
 
 The control launch must run with `method:=ruckig`, `input_rate_hz:=100.0` (its defaults)
@@ -20,6 +20,19 @@ ros2 param set /crx5ia/admittance left.damping "[300.0, 300.0, 300.0, 10.0, 10.0
 ros2 topic echo /crx5ia/admittance/state        # JSON: state, mode, errors, warnings, gains
 ```
 
+## Choosing the law
+
+`law:=cartesian` (default) or `law:=joint`, for both arms, fixed until restart
+(parameter `<side>.law`, read-only). Same M, D, K, limits and contact bound; formulas
+and differences: [control_law.md](../reference/control_law.md).
+
+| | `cartesian` | `joint` |
+| --- | --- | --- |
+| Use when | Upstream gives poses; axis locking needed | Upstream gives joints; working near singularities |
+| Reference | `pose_reference` | `joint_reference` |
+| Axes | Any subset | All six (enable refused otherwise) |
+| Singularity | Faults (IK, joint speed) | Keeps working; that direction gets stiffer |
+
 ## Enabling
 
 Both arms start `Disabled`. Enable needs fresh wrench and joint data, joints at rest,
@@ -29,13 +42,29 @@ The mode is decided at enable:
 
 | Mode | When | Behaviour |
 | --- | --- | --- |
-| `free` | No fresh reference | The reference is the pose at enable: hand guiding |
-| `reference` | A reference newer than 50 ms, within 5 mm and 3° of the measured pose | Follows the reference; the force pushes it off the reference |
+| `free` | No fresh reference | The reference is the pose (joints) at enable: hand guiding |
+| `reference` | A reference of the law's kind newer than 50 ms, within 5 mm and 3° of the measured pose (joint law: 0.5° per joint) | Follows the reference; the force pushes it off the reference |
 
 A reference that starts after a `free` enable is ignored (with a warning) until the
-next enable. After `Fault` or `Disabled`, enable starts again from the measured joints.
+next enable. A reference of the other law's kind is ignored with a warning. After `Fault` or `Disabled`, enable starts again from the measured joints.
 
 The force acts gradually over the first 0.5 s (`Enabling`, then `Enabled`).
+
+### Tare at enable
+
+The controller's force estimate carries a bias that grows after hand use (up to about
+3 N / 0.7 N·m on hardware) and only clears when the control stack restarts. Above the
+deadband it makes a free arm drift. With `tare_on_enable: true` (default) every enable
+takes the mean wrench of the last 0.5 s as bias and removes it until the next enable:
+
+- Hands off the arm when enabling. Enable is refused if the wrench is not steady, or the
+  bias exceeds 5 N / 1 N·m on any axis at the control point (someone is holding it).
+- The bias is kept as joint torques, so it stays valid when the arm moves to other poses.
+- Near a singularity (`sigma_min` < 0.05 with the default gains, about J5 < 6–8°) enable
+  keeps the previous tare and warns: the hand check is unreliable there.
+- A bias that builds up during a session stays until the next enable: disable and enable
+  (at rest, hands off) to tare again.
+- The ROS collision limiter still sees the untared wrench.
 
 ## Tuning
 
@@ -48,6 +77,7 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | `damping` D | N·s/m / N·m·s/rad | Speed per force: `v = F / D`. Larger = stiffer to push |
 | `stiffness` K | N/m / N·m/rad | Pull back to the reference: offset `F / K`. 0 = no spring |
 | `spring_force_limit` F_sat | N / N·m | Most force the spring applies; beyond it the arm yields |
+| `joint_regularization` ε | – (one value) | Joint law only. Larger: steadier near singularities, less exact elsewhere |
 
 | Default | Translation | Rotation |
 | --- | --- | --- |
@@ -55,6 +85,7 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | D | 100 N·s/m | 30 N·m·s/rad |
 | K | 0 | 0 |
 | F_sat | 12 N | 1 N·m |
+| ε (joint law) | 0.02 | |
 | Deadband | 1.5 N | 0.06 N·m |
 | Speed limit | 0.1 m/s | 0.5 rad/s |
 | Acceleration limit | 0.25 m/s² | 1 rad/s² |
@@ -102,12 +133,33 @@ with rotation inertia 1 kg·m² and an 8 Hz first-order filter).
 - The 6 Hz second-order filter passes 36 % at 9.6 Hz. A lower `filter_hz` suppresses
   more but adds delay (38 ms at 6 Hz, 57 ms at 4 Hz).
 - Backstop: the node faults an arm when the 3–15 Hz part of the raw flange wrench swings
-  beyond ±3 N or ±0.375 N·m 24 times within 2 s (`force oscillation: ...`).
+  beyond ±3 N or ±0.375 N·m 24 times within 2 s (`force oscillation: ...`). The joint
+  law watches the joint torques Jᵀ·W instead, with the same thresholds mapped to the
+  joints at the current pose (per joint max_i |∂τ_j/∂W_i|·threshold_i; about 1.7 N·m for
+  J1/J2 and 0.4 N·m for the wrist at the default pose).
+
+## Joint law near singularities
+
+`sigma_min` in the state (and GUI) is the weakest direction's transmission: about 0.35
+in ordinary poses, 0 at a singularity (e.g. J5 = 0, the wrist). Below `√ε` (0.14 by default) the
+state warns: pushing along that direction feels stiffer and moves the arm less, and the
+joints move at most 0.5 rad/s. Pushing through the singularity can leave a different
+joint configuration with the same pose; with K > 0 it does not return. Disable and
+enable again to restart from the measured joints.
+
+The flange wrench is FANUC's estimate from the joint torques (W = J⁻ᵀ·τ), so near a
+singularity its noise and bias grow ∝ 1/σ (×24 at J5 = 2° on hardware). Jᵀ·W in the joint
+law cancels this, and its oscillation check works on joint torques. What still sees the
+amplified wrench:
+
+- The ROS collision limiter in dual_crx_control can trip near a singularity without a real force.
+- The force bias is amplified too; the tare at enable removes it (see Tare at enable).
 
 ## Axes and control point
 
-- Untick an axis in the GUI or set `<side>.axes` to lock it. The arm is disabled; enable
-  again. In `reference` mode a locked axis follows the reference rigidly.
+- Cartesian law: untick an axis in the GUI or set `<side>.axes` to lock it. The arm is
+  disabled; enable again. In `reference` mode a locked axis follows the reference
+  rigidly. The joint law has no axis locking.
 - `<side>.control_frame` (restart needed) is any URDF link rigidly attached to the
   flange. The force is moved there from the flange (`τ_C = Rᵀ(τ − r × f)`); rotation is
   about it. The default `*_tcp` is 35 mm from the hand mount, not the fingertips.
@@ -132,7 +184,26 @@ from dual_crx_admittance.reference import make_pose_reference
 publisher.publish(make_pose_reference({'left': pose_4x4}, {'left': 'left_tcp'}, {'left': twist_world}))
 ```
 
-Joint-space senders must convert to the control-point pose (FK) first.
+With the cartesian law, joint-space senders must convert to the control-point pose (FK)
+first, or use the joint law.
+
+## Joint reference (joint law)
+
+`/crx5ia/admittance/joint_reference`, `trajectory_msgs/JointTrajectory`, the same
+contract as `/crx5ia/joint_targets` (an upstream only changes the topic):
+
+- `joint_names`: complete J1..J6 of one or both arms, any order;
+- exactly one point: `positions`, optional `velocities` (exact derivatives),
+  `accelerations` and `effort` empty.
+
+Send at 100 Hz. With velocities the node sends q + q̇, without them positions only. A
+stale reference (> 50 ms) holds its last joints; a step of more than 0.03 rad on any
+joint between messages faults the arm.
+
+```python
+from dual_crx_admittance.reference import make_joint_reference
+publisher.publish(make_joint_reference({'left': q}, {'left': qdot}))
+```
 
 ## What stops an arm
 
@@ -141,9 +212,11 @@ Joint-space senders must convert to the control-point pose (FK) first.
 | Disable, axis change | `Disabled` |
 | Limiter not `ARMED`, interpolator not `ACTIVE`, another sender | `Fault` (enabled arms) or enable refused |
 | Wrench or joint data older than 0.1 s, wrong wrench frame, invalid data | `Fault` |
-| IK failure (e.g. singularity), joint step or speed above limits | `Fault` |
-| Force oscillation (3–15 Hz, ±3 N or ±0.375 N·m, 24 swings in 2 s) | `Fault` |
-| Reference jump | `Fault` |
+| Cartesian law: IK failure (e.g. singularity); either law: joint step or speed above limits | `Fault` |
+| Joint law with an axis locked | Enable refused |
+| Wrench not steady or above 5 N / 1 N·m at enable (tare) | Enable refused |
+| Force oscillation (3–15 Hz, 24 swings in 2 s; flange wrench ±3 N / ±0.375 N·m, joint law: joint torques) | `Fault` |
+| Reference jump (pose or joint) | `Fault` |
 | Interpolator not following the targets (> 2° + 0.2 s × speed for 0.1 s) | `Fault` |
 | Joint within 1° of its limit (or its brake distance) | No fault: holds, pushing away releases it |
 
@@ -153,5 +226,5 @@ an explicit enable.
 ## Recording
 
 `record:=true` writes `runs/<time>_admittance/admittance.csv` (one row per arm and
-cycle: raw and filtered wrench, offset, command/reference/measured pose, q, q̇) and
-`run.json`. Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.
+cycle: law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose, q, q̇; joint
+law also q_ref, Δq, Δq̇, sigma_min) and `run.json`. Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.

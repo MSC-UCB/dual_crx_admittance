@@ -1,7 +1,11 @@
-"""Admittance law M·Δv̇ + D·Δv + sat(K·log(T_Δ), F_sat) = F_ext, integrated on SE(3).
+"""Admittance laws. No ROS. See docs/reference/control_law.md.
 
-No ROS. All six-vectors are [x, y, z, rx, ry, rz] in the control point's own axes,
-SI units (N, N·m, m, rad). See docs/reference/control_law.md.
+- cartesian: M·Δv̇ + D·Δv + sat(K·log(T_Δ), F_sat) = F_ext, integrated on SE(3).
+- joint: (JᵀMJ + M_0)·Δq̈ + (JᵀDJ + D_0)·Δq̇ + Jᵀ·sat(K·e, F_sat) + ε·sat(k_r·Δq, τ_r) = Jᵀ·F_ext,
+  integrated in joint space with the same Cartesian M, D, K.
+
+All six-vectors are [x, y, z, rx, ry, rz] in the control point's own axes, SI units
+(N, N·m, m, rad).
 """
 from dataclasses import dataclass
 import math
@@ -16,11 +20,15 @@ DEFAULT_STIFFNESS = (0.,) * 6                                # N/m, N·m/rad
 DEFAULT_SPRING_FORCE_LIMIT = (12., 12., 12., 1., 1., 1.)     # N, N·m
 DEFAULT_DEADBAND = (1.5, 1.5, 1.5, .06, .06, .06)            # N, N·m
 DEFAULT_FILTER_HZ = 6.                                       # second-order Butterworth
+DEFAULT_REGULARIZATION = .02     # joint law: M_0, D_0, K_0 = ε × the mean rotation M, D, K
+REGULARIZATION_RANGE = (.005, .5)
 
 # Motion limits of the offset Δv. Fixed on purpose: change them in code, not at runtime.
 VELOCITY_LIMIT = np.array([.1, .1, .1, .5, .5, .5])          # m/s, rad/s per axis
 SPEED_NORM_LIMIT = (.1, .5)                                  # |v|, |w|
 ACCELERATION_LIMIT = np.array([.25, .25, .25, 1., 1., 1.])   # m/s², rad/s²
+# Joint law only: near a singularity a small Cartesian speed can need a large joint speed.
+JOINT_VELOCITY_LIMIT, JOINT_ACCELERATION_LIMIT = .5, 2.      # rad/s, rad/s² per joint offset
 
 DT_MAX_SEC = .05
 EULER_RATIO_LIMIT = .25          # h · max(D/M, sqrt(K/M)) per substep
@@ -41,6 +49,7 @@ class Gains:
     damping: np.ndarray
     stiffness: np.ndarray
     spring_force_limit: np.ndarray
+    regularization: float = DEFAULT_REGULARIZATION      # ε, joint law only
 
     def rate(self):
         """Fastest mode per axis [1/s]: the explicit integration budget."""
@@ -50,17 +59,30 @@ class Gains:
         mix = lambda a, b: (1. - weight) * a + weight * b
         return Gains(mix(self.mass, target.mass), mix(self.damping, target.damping),
                      mix(self.stiffness, target.stiffness),
-                     mix(self.spring_force_limit, target.spring_force_limit))
+                     mix(self.spring_force_limit, target.spring_force_limit),
+                     float(mix(self.regularization, target.regularization)))
 
     def equals(self, other):
-        return all(np.array_equal(a, b) for a, b in zip(self.as_tuple(), other.as_tuple()))
+        return (all(np.array_equal(a, b) for a, b in zip(self.as_tuple(), other.as_tuple()))
+                and self.regularization == other.regularization)
 
     def as_tuple(self):
         return self.mass, self.damping, self.stiffness, self.spring_force_limit
 
+    def joint_terms(self):
+        """(M_0, D_0, k_r, τ_r): regularization mass and damping, joint spring and its limit.
+
+        Scaled from the mean rotation gains (same units as joint space), so M_0 : D_0
+        matches the rotation M : D. The joint spring is ε·sat(k_r·Δq, τ_r).
+        """
+        rotation = slice(3, 6)
+        mean = lambda v: float(np.mean(v[rotation]))
+        return (self.regularization * mean(self.mass), self.regularization * mean(self.damping),
+                mean(self.stiffness), mean(self.spring_force_limit))
+
 
 def validate_gains(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT_STIFFNESS,
-                   spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT):
+                   spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT, regularization=DEFAULT_REGULARIZATION):
     mass, damping = six(mass, 'mass'), six(damping, 'damping')
     stiffness, limit = six(stiffness, 'stiffness'), six(spring_force_limit, 'spring_force_limit')
     if np.any(mass <= 0) or np.any(damping <= 0):
@@ -69,7 +91,14 @@ def validate_gains(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT
         raise ValueError('stiffness must be zero or positive')
     if np.any(limit <= 0):
         raise ValueError('spring_force_limit must be positive')
-    gains = Gains(mass.copy(), damping.copy(), stiffness.copy(), limit.copy())
+    try:
+        regularization = float(regularization)
+    except (TypeError, ValueError):
+        raise ValueError('joint_regularization must be a number') from None
+    low, high = REGULARIZATION_RANGE
+    if not low <= regularization <= high:       # also rejects nan
+        raise ValueError(f'joint_regularization must be in [{low:g}, {high:g}]')
+    gains = Gains(mass.copy(), damping.copy(), stiffness.copy(), limit.copy(), regularization)
     if np.max(gains.rate()) > MAX_RATE:
         raise ValueError(f'D/M or sqrt(K/M) above {MAX_RATE:g} 1/s exceeds the integration '
                          'budget; increase M or reduce D/K')
@@ -207,6 +236,81 @@ def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None):
     if not np.isfinite(offset).all() or not np.isfinite(velocity).all():
         raise ValueError('nonfinite integration result')
     return offset, velocity
+
+
+def _scale_to(limit, value):
+    """Largest s in [0, 1] with |s·value| <= limit (elementwise)."""
+    return min(1., float(np.min(limit / np.maximum(np.abs(value), 1e-15))))
+
+
+def _velocity_scale(cartesian, joint):
+    scale = min(_scale_to(VELOCITY_LIMIT, cartesian), _scale_to(JOINT_VELOCITY_LIMIT, joint))
+    for start, cap in zip((0, 3), SPEED_NORM_LIMIT):
+        scale = min(scale, _scale_to(cap, np.linalg.norm(cartesian[start:start + 3])))
+    return scale
+
+
+def integrate_joint(delta_q, delta_qdot, wrench, gains, jacobian, error, dt, ramp=1.):
+    """Advance the joint offset (Δq, Δq̇) by dt; returns the new (Δq, Δq̇).
+
+    jacobian: control-point Jacobian in the control point's own axes (twist = J·q̇),
+    taken at the command at the start of the cycle and held for the cycle.
+    error: e = log(FK(q_ref)⁻¹·FK(q_cmd)) at the start of the cycle; advanced linearly
+    (e += J·h·Δq̇) inside the cycle. wrench: F_ext at the control point.
+
+    Each substep is linearly implicit (stable for any positive M_q, D_q):
+        (M_q + h·D_q + h²·g·K_t)·Δq̇⁺ = M_q·Δq̇ + h·g·(Jᵀ(F − sat(K·e)) − ε·sat(k_r·Δq))
+    K_t holds only the unsaturated spring components. Then the offset velocity, and
+    after it the change of velocity, are scaled as a whole (direction kept) to the
+    Cartesian and joint limits. All six axes are active.
+    """
+    if not math.isfinite(dt) or not 0 < dt <= DT_MAX_SEC:
+        raise ValueError('invalid integration dt')
+    count = max(1, math.ceil(dt * float(np.max(gains.rate())) / EULER_RATIO_LIMIT))
+    if count > MAX_SUBSTEPS:
+        raise ValueError('integration substep budget exceeded')
+    J = np.asarray(jacobian, dtype=float)
+    if J.shape != (6, 6) or not np.isfinite(J).all():
+        raise ValueError('expected a finite 6x6 Jacobian')
+    h, eye = dt / count, np.eye(6)
+    position, velocity = np.array(delta_q, dtype=float), np.array(delta_qdot, dtype=float)
+    error, wrench = np.array(error, dtype=float), np.asarray(wrench, dtype=float)
+    regular_mass, regular_damping, joint_stiffness, joint_limit = gains.joint_terms()
+    epsilon = gains.regularization
+    mass = J.T @ (gains.mass[:, None] * J) + regular_mass * eye
+    damping = J.T @ (gains.damping[:, None] * J) + regular_damping * eye
+    with np.errstate(over='raise', invalid='raise', divide='raise'):
+        for _ in range(count):
+            spring = gains.stiffness * error
+            tangent = np.where(np.abs(spring) < gains.spring_force_limit, gains.stiffness, 0.)
+            spring = np.clip(spring, -gains.spring_force_limit, gains.spring_force_limit)
+            joint_spring = joint_stiffness * position
+            joint_tangent = np.where(np.abs(joint_spring) < joint_limit, joint_stiffness, 0.)
+            joint_spring = np.clip(joint_spring, -joint_limit, joint_limit)
+            matrix = (mass + h * damping +
+                      h * h * ramp * (J.T @ (tangent[:, None] * J) + epsilon * np.diag(joint_tangent)))
+            rhs = mass @ velocity + h * ramp * (J.T @ (wrench - spring) - epsilon * joint_spring)
+            goal = np.linalg.solve(matrix, rhs)
+            goal *= _velocity_scale(J @ goal, goal)
+            change = goal - velocity
+            velocity = velocity + change * min(_scale_to(ACCELERATION_LIMIT * h, J @ change),
+                                               _scale_to(JOINT_ACCELERATION_LIMIT * h, change))
+            position = position + h * velocity
+            error = error + h * (J @ velocity)
+    if not np.isfinite(position).all() or not np.isfinite(velocity).all():
+        raise ValueError('nonfinite integration result')
+    return position, velocity
+
+
+def singular_value(jacobian, gains):
+    """σ_min = sqrt(λ_min(JᵀDJ) / d_r): the weakest direction's transmission (1 when normal).
+
+    Below sqrt(ε) that direction is governed by the joint regularization.
+    """
+    J = np.asarray(jacobian, dtype=float)
+    weighted = J.T @ (gains.damping[:, None] * J)
+    smallest = float(np.linalg.eigvalsh(.5 * (weighted + weighted.T))[0])
+    return math.sqrt(max(smallest, 0.) / float(np.mean(gains.damping[3:])))
 
 
 def smoothstep(u):
