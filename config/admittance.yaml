@@ -5,7 +5,7 @@
 # <side>.law (cartesian | joint) is set by the launch argument law:=, both arms.
 /**/admittance:
   ros__parameters:
-    control_rate_hz: 100.0          # must equal the control launch's input_rate_hz
+    control_rate_hz: 125.0          # = the controller's force update rate; the control launch needs input_rate_hz:=125.0
     filter_hz: 6.0                  # second-order Butterworth low-pass on the wrench
     deadband: [1.5, 1.5, 1.5, 0.06, 0.06, 0.06]
     record: false                   # true: runs/<time>_admittance/admittance.csv

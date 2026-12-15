@@ -51,7 +51,8 @@ From the flange wrench (f, τ) to the admittance input, in order:
 
 ## Integration
 
-Every 10 ms, in n substeps with `h·max(D/M, √(K/M)) ≤ 0.25`:
+Every control cycle (8 ms; dt = the time between cycle times), in n substeps with
+`h·max(D/M, √(K/M)) ≤ 0.25`:
 
 ```text
 a   = clip((g·(F_ext − sat(K·e, F_sat)) − D·Δv) / M, ±a_max)

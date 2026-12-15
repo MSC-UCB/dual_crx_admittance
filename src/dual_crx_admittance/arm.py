@@ -155,7 +155,7 @@ class ArmAdmittance:
         self.state, self.error, self.mode = DISABLED, '', None
         self.received_frame = None
         self.raw = None
-        self.wrench_at = self.pose_at = self.reference_at = -math.inf
+        self.wrench_at = self.pose_at = self.reference_at = self.wrench_changed_at = -math.inf
         self.wrench_error = self.pose_error = 'waiting for data'
         self.q = self.actual_pose = self.joint_velocity = None
         self.reference_pose = self.reference_twist = None       # cartesian law
@@ -225,6 +225,11 @@ class ArmAdmittance:
 
     # ----- inputs ----------------------------------------------------------
     def wrench(self, values, frame_id, now):
+        """Take one flange wrench sample; True when its value differs from the last one.
+
+        The controller updates the value every 8 ms and the broadcaster republishes it
+        every 2 ms: a new value marks a controller cycle (see cycle_clock).
+        """
         self.received_frame = frame_id
         raw = np.asarray(values, dtype=float)
         error = (f'wrench frame must be {self.flange_frame}' if frame_id != self.flange_frame else
@@ -233,7 +238,10 @@ class ArmAdmittance:
             self.stop(error or 'wrench timeout', fault=True)
         if error:
             self.wrench_error, self.wrench_at = error, -math.inf
-            return
+            return False
+        changed = self.raw is None or not np.array_equal(raw, self.raw)
+        if changed:
+            self.wrench_changed_at = now
         self.recent.append((now, raw))
         while self.recent and now - self.recent[0][0] > TARE_WINDOW_SEC:
             self.recent.popleft()
@@ -241,7 +249,7 @@ class ArmAdmittance:
         self.raw, self.wrench_at, self.wrench_error = raw, now, ''
         if self.law == JOINT:
             if self.wrench_to_torque is None:     # no joints yet: nothing to watch
-                return
+                return changed
             swinging = self.oscillation(self.wrench_to_torque @ raw, now)
             where = f'{JOINT_LABELS[swinging[0]]} torque' if swinging else ''
         else:
@@ -250,9 +258,17 @@ class ArmAdmittance:
         if swinging and self.active:
             self.stop(f'force oscillation: {where} at about {swinging[1]:.0f} Hz. '
                       'Raise mass/inertia or lower filter_hz', fault=True)
+        return changed
 
     def feedback(self, q, velocity, now):
         if self.model is None:
+            return
+        if (velocity is not None and self.q is not None and self.joint_velocity is not None and not self.pose_error
+                and np.array_equal(q, self.q) and np.array_equal(velocity, self.joint_velocity)):
+            # Repeated sample (republished between controller updates): only refresh its age.
+            if self.active and now - self.pose_at > POSE_TIMEOUT_SEC:
+                self.stop('joint feedback timeout', fault=True)
+            self.pose_at = now
             return
         try:
             q = np.asarray(q, dtype=float)

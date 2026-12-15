@@ -1,4 +1,4 @@
-"""Node logic in-process (no control stack): services, parameters, grouping, chain checks."""
+"""Node logic in-process (no control stack): services, parameters, per-arm cycles, chain checks."""
 import json
 import math
 import time
@@ -16,7 +16,7 @@ from std_srvs.srv import SetBool
 from dual_crx_control.robot.joint_config import JOINT_NAMES, SIDES
 
 from dual_crx_admittance.frames import se3_exp
-from dual_crx_admittance.node import AdmittanceNode
+from dual_crx_admittance.node import DEFAULT_CONTROL_RATE_HZ, AdmittanceNode
 from dual_crx_admittance.reference import make_pose_reference
 
 
@@ -46,7 +46,8 @@ def make_node(description, tmp_path, monkeypatch):
             arm.force_threshold = 20.
         node.sent = []
         for client in node.target_clients.values():
-            client.publish = lambda commands, velocities=None: node.sent.append((commands, velocities))
+            client.publish = lambda commands, velocities=None, stamp=None: node.sent.append(
+                (commands, velocities, stamp))
         nodes.append(node)
         for _ in range(25):                      # samples for the tare at enable
             feed(node)
@@ -61,31 +62,59 @@ def make_node(description, tmp_path, monkeypatch):
         rclpy.shutdown()
 
 
-def feed(node, forces=None):
+def feed(node, forces=None, dither=0.):
     for side, arm in node.arms.items():
         q = HOME[side] if arm.command_q is None else arm.command_q
         node.receive_feedback(side, joint_state(side, q))
-        node.receive_wrench(side, wrench(side, (forces or {}).get(side, (0., 0., 0.))))
+        force = np.add((forces or {}).get(side, (0., 0., 0.)), (dither, 0., 0.))
+        node.receive_wrench(side, wrench(side, force))
 
 
 def cycle(node, count=1, forces=None):
+    """One controller force update per call: a new wrench value one period later -> one cycle per arm."""
     for _ in range(count):
-        time.sleep(.01)
-        feed(node, forces)
-        node.cycle()
+        time.sleep(1. / DEFAULT_CONTROL_RATE_HZ)
+        node.updates = getattr(node, 'updates', 0) + 1
+        feed(node, forces, dither=1e-9 * (node.updates % 2 + 1))
 
 
 def enable(node, side, value=True):
     return node.enable_service(side, SetBool.Request(data=value), SetBool.Response())
 
 
-def test_enable_both_publishes_one_message_with_velocities(make_node):
+def test_each_arm_publishes_its_own_stamped_target(make_node):
     node = make_node()
     assert enable(node, 'left').success and enable(node, 'right').success
     cycle(node)
-    commands, velocities = node.sent[-1]
-    assert set(commands) == set(SIDES) and set(velocities) == set(SIDES)
+    by_arm = {tuple(c): (c, v, stamp) for c, v, stamp in node.sent[-2:]}
+    assert set(by_arm) == {('left',), ('right',)}
+    commands, velocities, stamp = by_arm[('left',)]
+    assert set(velocities) == {'left'} and stamp.sec > 0
     np.testing.assert_allclose(commands['left'], HOME['left'])
+
+
+def test_cycles_follow_new_force_values_only(make_node):
+    node = make_node(active_arms=['left'])
+    enable(node, 'left')
+    cycle(node, 2)
+    count = len(node.sent)
+    time.sleep(1. / DEFAULT_CONTROL_RATE_HZ)
+    feed(node, dither=1e-9 * (node.updates % 2 + 1))     # the same value republished: no cycle
+    assert len(node.sent) == count
+    cycle(node)
+    assert len(node.sent) == count + 1
+    stamps = [stamp.sec + 1e-9 * stamp.nanosec for *_, stamp in node.sent[-2:]]
+    assert stamps[1] - stamps[0] == pytest.approx(2. / DEFAULT_CONTROL_RATE_HZ, abs=2e-3)   # on the cycle grid
+
+
+def test_watchdog_runs_a_cycle_without_new_force_values(make_node):
+    node = make_node(active_arms=['left'])
+    enable(node, 'left')
+    cycle(node)
+    count = len(node.sent)
+    time.sleep(2. / DEFAULT_CONTROL_RATE_HZ)
+    node.watchdog()
+    assert len(node.sent) == count + 1 and node.arms['left'].active
 
 
 def test_mixed_output_levels_are_sent_separately(make_node):
@@ -96,7 +125,7 @@ def test_mixed_output_levels_are_sent_separately(make_node):
     assert enable(node, 'right').message == 'enabled (reference)'
     node.receive_reference(make_pose_reference({'right': right.actual_pose}, {'right': 'right_tcp'}))
     cycle(node)
-    by_arm = {tuple(c): v for c, v in node.sent[-2:]}
+    by_arm = {tuple(c): v for c, v, _ in node.sent[-2:]}
     assert by_arm[('left',)] is not None and by_arm[('right',)] is None
 
 
@@ -130,7 +159,7 @@ def test_faults_from_any_callback_are_logged_once(make_node):
     cycle(node, 3)
     assert not logged
     node.arms['left'].stop('force oscillation: test', fault=True)   # as raised inside the wrench callback
-    node.cycle(), node.cycle()
+    node.watchdog(), node.watchdog()
     assert logged == ['left: fault: force oscillation: test']
     enable(node, 'left')
     cycle(node, 2)
@@ -203,13 +232,14 @@ def test_interpolator_deviation_faults(make_node):
 ])
 def test_chain_checks_the_interpolator_configuration(make_node, info, match):
     node = make_node()
-    node.target_clients[tuple(SIDES)].available = lambda: True
+    for client in node.target_clients.values():
+        client.available = lambda: True
     node.count_publishers = lambda topic: 1
     node.request_parameters = lambda now: None
     node.interpolator = info
     node.check_chain(time.monotonic())
     assert match in node.chain_error
-    node.interpolator = dict(method='ruckig', input_rate_hz=100.)
+    node.interpolator = dict(method='ruckig', input_rate_hz=DEFAULT_CONTROL_RATE_HZ)
     node.check_chain(time.monotonic())
     assert node.chain_error == ''
     node.count_publishers = lambda topic: 5
@@ -236,6 +266,8 @@ def test_recording_writes_one_row_per_arm_and_cycle(make_node, tmp_path):
     run = next(tmp_path.glob('*_admittance'))
     rows = (run / 'admittance.csv').read_text().splitlines()
     assert len(rows) == 1 + 5 and rows[1].split(',')[1] == 'left'
+    header, first = rows[0].split(','), rows[1].split(',')
+    assert first[header.index('trigger')] == 'wrench' and 0 < float(first[header.index('wrench_age_ms')]) < 5
     assert json.loads((run / 'run.json').read_text())['control_frames']['left'] == 'left_tcp'
 
 

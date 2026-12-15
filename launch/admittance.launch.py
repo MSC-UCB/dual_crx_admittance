@@ -4,8 +4,8 @@
     ros2 launch dual_crx_admittance admittance.launch.py active_arms:="[left]" gui:=false record:=true
     ros2 launch dual_crx_admittance admittance.launch.py law:=joint
 
-The control launch must run with method:=ruckig and input_rate_hz:=100.0 (its defaults)
-and the collision limiter on. Arms start disabled; enable from the GUI or with
+The control launch must run with method:=ruckig (default), input_rate_hz:=125.0 (not its
+default) and the collision limiter on. Arms start disabled; enable from the GUI or with
     ros2 service call /crx5ia/admittance/left/enable std_srvs/srv/SetBool "{data: true}"
 """
 from launch import LaunchDescription

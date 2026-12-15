@@ -1,7 +1,9 @@
 """Recording of the admittance node.
 
 run.json        metadata and every node parameter at start
-admittance.csv  one row per arm and control cycle
+admittance.csv  one row per arm and control cycle; time is the cycle time, trigger is
+                wrench (a new force value) or free (none arrived), wrench_age_ms is the time
+                from that value's arrival to the target being sent
 params.jsonl    one line per accepted parameter change: {"time", "wall_time", "changes"}
                 ("time" is the same monotonic clock as the CSV's time column)
 """
@@ -45,7 +47,7 @@ class Recorder:
         (directory / 'run.json').write_text(json.dumps(metadata, indent=2, default=plain))
         self.file = (directory / 'admittance.csv').open('w', newline='')
         self.writer = csv.writer(self.file)
-        self.writer.writerow(['time', 'side', 'law', 'state', 'mode', 'wall', 'sigma_min'] +
+        self.writer.writerow(['time', 'side', 'law', 'state', 'mode', 'wall', 'sigma_min', 'trigger', 'wrench_age_ms'] +
                              [f'{group}_{axis}' for group, axes in GROUPS for axis in axes])
 
     def parameters(self, now, changes):
@@ -54,13 +56,14 @@ class Recorder:
         with (self.directory / 'params.jsonl').open('a') as file:
             file.write(json.dumps(line, default=plain) + '\n')
 
-    def row(self, now, arm, candidate):
+    def row(self, now, arm, candidate, trigger='', wrench_age=None):
         def values(v):
             return [''] * 6 if v is None else [f'{float(x):.7g}' for x in np.asarray(v).ravel()]
         reference_pose = candidate.reference_pose
         sigma = '' if candidate.sigma_min is None else f'{candidate.sigma_min:.5g}'
         self.writer.writerow(
-            [f'{now:.6f}', arm.side, arm.law, arm.state, arm.mode or '', candidate.wall, sigma] +
+            [f'{now:.6f}', arm.side, arm.law, arm.state, arm.mode or '', candidate.wall, sigma, trigger,
+             '' if wrench_age is None else f'{wrench_age * 1e3:.3f}'] +
             values(arm.raw) + values(arm.tare_control()) + values(arm.control_wrench) + values(arm.effective) +
             values(candidate.velocity) + values(se3_log(candidate.offset)) +
             values(pose_vector(candidate.pose)) +

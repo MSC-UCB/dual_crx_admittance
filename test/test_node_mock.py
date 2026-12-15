@@ -1,8 +1,10 @@
 """Opt-in end-to-end test against the dual_crx_control mock stack (ADMITTANCE_ROS_MOCK=1).
 
-Starts dual_arm.launch.py (mock, Ruckig, 100 Hz, collision limiter on) with the limiter's
-wrench remapped to synthetic test topics, and runs the admittance node in-process on
-the same topics. Never run on a real robot's domain.
+Starts dual_arm.launch.py (mock, Ruckig, input_rate_hz 125, collision limiter on) with the
+limiter's wrench remapped to synthetic test topics, and runs the admittance node in-process
+on the same topics. The synthetic wrench is published every 2 ms and changes value every
+8 ms, the two arms 4 ms apart, like the controller's force estimate. Never run on a real
+robot's domain.
 """
 from contextlib import contextmanager
 import os
@@ -22,14 +24,18 @@ from trajectory_msgs.msg import JointTrajectory
 
 from dual_crx_control.robot.joint_config import JOINT_NAMES, JOINT_TARGETS_TOPIC, SIDES, arm_topic
 
+from dual_crx_admittance.arm import TARE_WINDOW_SEC
 from dual_crx_admittance.frames import inverse, se3_log
-from dual_crx_admittance.node import AdmittanceNode, JOINT_REFERENCE_TOPIC, REFERENCE_TOPIC, admittance_topic
+from dual_crx_admittance.node import (
+    DEFAULT_CONTROL_RATE_HZ, JOINT_REFERENCE_TOPIC, REFERENCE_TOPIC, AdmittanceNode, admittance_topic)
 from dual_crx_admittance.reference import make_joint_reference, make_pose_reference
 
 pytestmark = pytest.mark.skipif(os.environ.get('ADMITTANCE_ROS_MOCK') != '1',
                                 reason='opt-in mock stack test (ADMITTANCE_ROS_MOCK=1)')
 DOMAIN = 193
 WRENCH = '/admittance_test/{}/wrench'
+UPDATE_SEC, PUBLISH_SEC = 1. / DEFAULT_CONTROL_RATE_HZ, .002
+PHASE = {'left': 0., 'right': .004}
 
 
 @contextmanager
@@ -52,7 +58,8 @@ def generate_launch_description():
     log_path = tmp_path / 'stack.log'
     environment = dict(os.environ, ROS_DOMAIN_ID=str(DOMAIN), ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST')
     with log_path.open('w') as log:
-        process = subprocess.Popen(['ros2', 'launch', str(wrapper), 'mock:=true', 'rviz:=false'],
+        process = subprocess.Popen(['ros2', 'launch', str(wrapper), 'mock:=true', 'rviz:=false',
+                                    f'input_rate_hz:={DEFAULT_CONTROL_RATE_HZ}'],
                                    env=environment, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rclpy.init(domain_id=DOMAIN)
     try:
@@ -87,7 +94,10 @@ class Harness:
         probe.create_subscription(JointTrajectory, JOINT_TARGETS_TOPIC, self.targets.append, 100)
         self.wrench_publishers = {s: probe.create_publisher(WrenchStamped, WRENCH.format(s), 1) for s in SIDES}
         self.control = {s: np.zeros(6) for s in SIDES}       # wanted wrench at each control point
-        probe.create_timer(.008, self.publish_wrenches)
+        self.values = {s: None for s in SIDES}               # flange wrench of the current update
+        self.updates = {s: 0 for s in SIDES}
+        self.started = time.monotonic()
+        probe.create_timer(PUBLISH_SEC, self.publish_wrenches)
         self.clients = {s: probe.create_client(SetBool, admittance_topic(s, 'enable')) for s in SIDES}
         self.pose_publisher = probe.create_publisher(type(make_pose_reference({}, {})), REFERENCE_TOPIC, 10)
         self.joint_publisher = probe.create_publisher(JointTrajectory, JOINT_REFERENCE_TOPIC, 10)
@@ -95,11 +105,17 @@ class Harness:
         probe.create_timer(.01, self.publish_reference)
 
     def publish_wrenches(self):
+        """Every 2 ms; a new value every 8 ms per arm (with a 1e-6 N dither so it always changes)."""
         for side, publisher in self.wrench_publishers.items():
             arm, message = self.node.arms[side], WrenchStamped()
+            update = int((time.monotonic() - self.started - PHASE[side]) // UPDATE_SEC)
+            if update != self.updates[side] or self.values[side] is None:
+                self.updates[side] = update
+                force = arm.flange_rotation @ self.control[side][:3] + np.array([1e-6 * (update % 2), 0., 0.])
+                torque = arm.flange_rotation @ self.control[side][3:] + np.cross(arm.flange_offset, force)
+                self.values[side] = (force, torque)
+            force, torque = self.values[side]
             message.header.frame_id = arm.flange_frame
-            force = arm.flange_rotation @ self.control[side][:3]
-            torque = arm.flange_rotation @ self.control[side][3:] + np.cross(arm.flange_offset, force)
             message.wrench.force.x, message.wrench.force.y, message.wrench.force.z = map(float, force)
             message.wrench.torque.x, message.wrench.torque.y, message.wrench.torque.z = map(float, torque)
             publisher.publish(message)
@@ -132,6 +148,11 @@ class Harness:
     def settled(self):
         return all(a.joint_velocity is not None and np.max(np.abs(a.joint_velocity)) < .02
                    for a in self.node.arms.values())
+
+    def rest(self):
+        """Arms at rest and the tare window (0.5 s) free of the last push."""
+        self.wait(self.settled)
+        self.spin(TARE_WINDOW_SEC)
 
     def ready(self):
         node = self.node
@@ -168,14 +189,19 @@ def test_mock_hand_guiding_reference_and_limiter(tmp_path):
         node, targets = h.node, h.targets
         try:
             h.ready()
-            assert node.interpolator['method'] == 'ruckig' and node.interpolator['input_rate_hz'] == 100.
+            assert node.interpolator['method'] == 'ruckig'
+            assert node.interpolator['input_rate_hz'] == DEFAULT_CONTROL_RATE_HZ
             assert not targets
             motions = h.push_both_along_z()
             for side, sign in (('left', 1.), ('right', -1.)):
                 motion = motions[side]
                 assert sign * motion[2] > .01, motion
                 assert np.max(np.abs(motion[[0, 1, 3, 4, 5]])) < .05 * abs(motion[2]), motion
-            assert any(len(m.joint_names) == 12 and m.points[0].velocities for m in targets)
+            assert all(len(m.joint_names) == 6 for m in targets)                  # one arm per target
+            assert {m.joint_names[0] for m in targets if m.points[0].velocities} == {'left_J1', 'right_J1'}
+            status = node.status(time.monotonic())['arms']
+            assert all(status[s]['force_update_ms'] == pytest.approx(8., abs=1.) for s in SIDES), status
+            assert all(status[s]['cycle_realigned'] <= 1 for s in SIDES), status
             # Disable left: only right targets follow.
             assert h.call('left', False).success
             h.spin(.1)
@@ -183,7 +209,7 @@ def test_mock_hand_guiding_reference_and_limiter(tmp_path):
             h.spin(.1)
             assert targets[since:] and all(m.joint_names == JOINT_NAMES['right'] for m in targets[since:])
             assert h.call('right', False).success
-            h.wait(h.settled)
+            h.rest()
             # Reference mode on the left arm: follow a 2 cm, 2 cm/s move along world x.
             arm = node.arms['left']
             start_pose = arm.actual_pose.copy()
@@ -221,7 +247,7 @@ def test_mock_joint_law(tmp_path):
                 assert sign * motion[2] > .01, motion
                 assert np.max(np.abs(motion[[0, 1, 3, 4, 5]])) < .1 * abs(motion[2]), motion
             assert all(h.call(s, False).success for s in SIDES)
-            h.wait(h.settled)
+            h.rest()
             # Joint reference on the left arm: J1 +2° at 2°/s, with velocities.
             arm = node.arms['left']
             start = arm.q.copy()

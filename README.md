@@ -10,7 +10,7 @@ works near singularities); chosen at launch with `law:=`.
 upstream (teleoperation, policy)
    │  /crx5ia/admittance/pose_reference or joint_reference   optional; without it: hand guiding
    ▼
-admittance node (100 Hz)  ◄── flange wrench, joint states
+admittance node (125 Hz)  ◄── flange wrench, joint states   one cycle per controller force update
    │  /crx5ia/joint_targets
    ▼
 dual_crx_control (interpolator, motion gate, limits) → arms

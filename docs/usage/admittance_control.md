@@ -9,8 +9,28 @@ How to run, tune and feed the admittance node. Formulas:
 ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [law:=joint] [gui:=false] [record:=true]
 ```
 
-The control launch must run with `method:=ruckig`, `input_rate_hz:=100.0` (its defaults)
-and the collision limiter on. Until then the node reports why it cannot enable.
+The control launch must run with `method:=ruckig` (default), `input_rate_hz:=125.0` (not
+its default 100) and the collision limiter on:
+
+```bash
+ros2 launch dual_crx_control dual_arm.launch.py mock:=false rviz:=false input_rate_hz:=125.0
+```
+
+Until then the node reports why it cannot enable.
+
+## Timing
+
+The controller updates its force estimate every 8 ms. Each arm runs one control cycle
+per update, right when the new value arrives (1–2 ms later, mock), and sends its own
+target. Targets are stamped on a grid locked to the updates, so the 2 ms arrival jitter
+does not reach the interpolator. Without a new value (identical values, a dropped
+update) the cycle runs 4 ms late with the last value.
+
+- `control_rate_hz` (default 125) must equal the force update rate and the control
+  launch's `input_rate_hz`. A mismatch with the force rate shows as a warning in the state;
+  one with `input_rate_hz` blocks enable.
+- State per arm: `force_update_ms` (median interval of new force values) and
+  `cycle_realigned` (phase jumps; one at startup is normal).
 
 Without the GUI:
 
@@ -174,7 +194,7 @@ amplified wrench:
   velocity of the control-point origin and angular velocity, world axes),
   `accelerations` empty.
 
-Send at 100 Hz. Velocities must be exact derivatives of your trajectory, never
+Send at 100–125 Hz. Velocities must be exact derivatives of your trajectory, never
 differences of poses. With velocities the node sends q + q̇ (less lag); without, it
 sends positions only. A stale reference (> 50 ms) holds its last pose; a jump of more
 than 10 mm or 0.05 rad between messages faults the arm.
@@ -196,7 +216,7 @@ contract as `/crx5ia/joint_targets` (an upstream only changes the topic):
 - exactly one point: `positions`, optional `velocities` (exact derivatives),
   `accelerations` and `effort` empty.
 
-Send at 100 Hz. With velocities the node sends q + q̇, without them positions only. A
+Send at 100–125 Hz. With velocities the node sends q + q̇, without them positions only. A
 stale reference (> 50 ms) holds its last joints; a step of more than 0.03 rad on any
 joint between messages faults the arm.
 
@@ -226,6 +246,7 @@ an explicit enable.
 ## Recording
 
 `record:=true` writes `runs/<time>_admittance/admittance.csv` (one row per arm and
-cycle: law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose, q, q̇; joint
-law also q_ref, Δq, Δq̇, sigma_min), `run.json` (all node parameters at start) and
+cycle: cycle time, trigger (`wrench` or `free`: no new value), wrench age (new value arrived →
+target sent), law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose,
+q, q̇; joint law also q_ref, Δq, Δq̇, sigma_min), `run.json` (all node parameters at start) and
 `params.jsonl` (each accepted parameter change; `time` matches the CSV's time column). Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.
