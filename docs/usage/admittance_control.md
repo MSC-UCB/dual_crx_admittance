@@ -227,4 +227,5 @@ an explicit enable.
 
 `record:=true` writes `runs/<time>_admittance/admittance.csv` (one row per arm and
 cycle: law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose, q, q̇; joint
-law also q_ref, Δq, Δq̇, sigma_min) and `run.json`. Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.
+law also q_ref, Δq, Δq̇, sigma_min), `run.json` (all node parameters at start) and
+`params.jsonl` (each accepted parameter change; `time` matches the CSV's time column). Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.

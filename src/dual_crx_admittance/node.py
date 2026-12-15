@@ -162,7 +162,8 @@ class AdmittanceNode(Node):
             active_arms=list(self.active_arms), control_rate_hz=self.control_rate,
             deadband=list(deadband), filter_hz=filter_hz, tare_on_enable=self.tare_on_enable,
             laws={s: a.law for s, a in self.arms.items()},
-            control_frames={s: a.control_frame for s, a in self.arms.items()}))
+            control_frames={s: a.control_frame for s, a in self.arms.items()},
+            parameters={name: p.value for name, p in sorted(self.get_parameters_by_prefix('').items())}))
         self.create_timer(1., self.recorder.flush, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(f'Recording to {directory}')
 
@@ -274,6 +275,8 @@ class AdmittanceNode(Node):
             if axes is not None and not np.array_equal(axes, arm.axes):
                 arm.select_axes(axes)
                 self.get_logger().info(f'{side}: axes {axes.tolist()}; arm disabled, enable again')
+        if self.recorder is not None:
+            self.recorder.parameters(time.monotonic(), {p.name: p.value for p in parameters})
         return SetParametersResult(successful=True)
 
     def check_spring_limit(self, gains):
