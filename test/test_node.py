@@ -239,6 +239,19 @@ def test_recording_writes_one_row_per_arm_and_cycle(make_node, tmp_path):
     assert json.loads((run / 'run.json').read_text())['control_frames']['left'] == 'left_tcp'
 
 
+def test_recording_logs_all_parameters_and_each_change(make_node, tmp_path):
+    node = make_node(record=True)
+    run = next(tmp_path.glob('*_admittance'))
+    parameters = json.loads((run / 'run.json').read_text())['parameters']
+    assert parameters['left.damping'][0] == 100. and parameters['right.law'] == 'cartesian'
+    assert not (run / 'params.jsonl').exists()
+    assert node.set_parameters([Parameter('left.damping', value=[200.] * 3 + [20.] * 3)])[0].successful
+    assert not node.set_parameters([Parameter('left.mass', value=[-1.] * 6)])[0].successful   # not logged
+    lines = [json.loads(line) for line in (run / 'params.jsonl').read_text().splitlines()]
+    assert len(lines) == 1 and lines[0]['changes'] == {'left.damping': [200.] * 3 + [20.] * 3}
+    assert lines[0]['time'] <= time.monotonic()
+
+
 def test_reference_pose_moves_the_command(make_node):
     node = make_node(active_arms=['left'])
     arm = node.arms['left']

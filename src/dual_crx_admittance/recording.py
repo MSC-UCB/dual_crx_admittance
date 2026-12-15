@@ -1,6 +1,13 @@
-"""Per-cycle CSV recording of the admittance node (run.json + admittance.csv)."""
+"""Recording of the admittance node.
+
+run.json        metadata and every node parameter at start
+admittance.csv  one row per arm and control cycle
+params.jsonl    one line per accepted parameter change: {"time", "wall_time", "changes"}
+                ("time" is the same monotonic clock as the CSV's time column)
+"""
 import csv
 import json
+import time
 
 import numpy as np
 
@@ -27,14 +34,25 @@ GROUPS = (
 )
 
 
+def plain(value):
+    """JSON form of a parameter value (arrays come back as array.array or numpy)."""
+    return value.tolist() if hasattr(value, 'tolist') else list(value)
+
+
 class Recorder:
     def __init__(self, directory, metadata):
         self.directory = directory
-        (directory / 'run.json').write_text(json.dumps(metadata, indent=2, default=str))
+        (directory / 'run.json').write_text(json.dumps(metadata, indent=2, default=plain))
         self.file = (directory / 'admittance.csv').open('w', newline='')
         self.writer = csv.writer(self.file)
         self.writer.writerow(['time', 'side', 'law', 'state', 'mode', 'wall', 'sigma_min'] +
                              [f'{group}_{axis}' for group, axes in GROUPS for axis in axes])
+
+    def parameters(self, now, changes):
+        """Append one accepted parameter change (name -> new value)."""
+        line = dict(time=round(now, 6), wall_time=round(time.time(), 6), changes=changes)
+        with (self.directory / 'params.jsonl').open('a') as file:
+            file.write(json.dumps(line, default=plain) + '\n')
 
     def row(self, now, arm, candidate):
         def values(v):
