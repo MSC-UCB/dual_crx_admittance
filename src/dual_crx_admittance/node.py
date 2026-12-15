@@ -9,11 +9,17 @@ Interfaces (all absolute):
        /crx5ia/admittance/state (JSON in std_msgs/String, latched)
        /crx5ia/admittance/<side>/wrench_filtered, /crx5ia/admittance/<side>/offset_twist
   srv  /crx5ia/admittance/<side>/enable (std_srvs/SetBool)
-  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.joint_regularization/.axes
+  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.joint_regularization/.axes,
+       <side>.velocity_limit/.acceleration_limit/.joint_velocity_limit/.joint_acceleration_limit
        (settable while running); <side>.law, <side>.control_frame, tare_on_enable (read-only)
 
+Timing: each arm runs one control cycle per controller force update (every 8 ms), right
+when the new wrench value arrives, and publishes its own target stamped with the
+phase-locked cycle time (cycle_clock). A watchdog timer runs a cycle without new data
+half a period late and does the slow housekeeping (chain checks, state).
+
 One executor thread runs every callback, so service calls, parameter changes and the
-control cycle never interleave.
+control cycles never interleave.
 """
 from functools import partial
 import json
@@ -26,6 +32,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
 from rcl_interfaces.srv import GetParameters
 from geometry_msgs.msg import TwistStamped, WrenchStamped
@@ -37,13 +44,14 @@ from trajectory_msgs.msg import JointTrajectory, MultiDOFJointTrajectory
 from dual_crx_control.interpolation.client import JointTargetClient
 from dual_crx_control.robot.joint_config import (
     INTERPOLATED_COMMANDS_TOPIC, INTERPOLATION_NODE, JOINT_NAMES, JOINT_TARGETS_TOPIC,
-    LIMITER_STATE_TOPIC, ROBOT_DESCRIPTION_TOPIC, SIDES, arm_topic, declare_active_arms,
+    LIMITER_STATE_TOPIC, ROBOT_DESCRIPTION_TOPIC, arm_topic, declare_active_arms,
     ordered_feedback)
 
 from dual_crx_admittance.arm import CARTESIAN, FAULT, LAWS, ArmAdmittance
+from dual_crx_admittance.cycle_clock import CycleClock
 from dual_crx_admittance.law import (
     DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_MASS, DEFAULT_REGULARIZATION,
-    DEFAULT_SPRING_FORCE_LIMIT, DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains)
+    DEFAULT_LIMITS, DEFAULT_SPRING_FORCE_LIMIT, DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains, validate_limits)
 from dual_crx_admittance.reference import parse_joint_reference, parse_pose_reference
 
 NAMESPACE, NODE_NAME = '/crx5ia', 'admittance'
@@ -56,9 +64,18 @@ GAIN_KEYS = ('mass', 'damping', 'stiffness', 'spring_force_limit')
 GAIN_DEFAULTS = dict(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT_STIFFNESS,
                      spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT)
 REGULARIZATION_KEY = 'joint_regularization'
+LIMIT_DEFAULTS = dict(velocity_limit=DEFAULT_LIMITS.velocity.tolist(),
+                      acceleration_limit=DEFAULT_LIMITS.acceleration.tolist(),
+                      joint_velocity_limit=DEFAULT_LIMITS.joint_velocity,
+                      joint_acceleration_limit=DEFAULT_LIMITS.joint_acceleration)
+LIMIT_KEYS = tuple(LIMIT_DEFAULTS)
 INTERPOLATOR_PARAMETERS = ('method', 'input_rate_hz', 'acceleration_limit_fraction',
                            'jerk_limit_fraction', 'ruckig_target_timeout')
 GRAPH_CHECK_SEC, STATE_PERIOD_SEC, PARAMETER_TIMEOUT_SEC = .5, .1, 2.
+INTERPOLATOR_LOST = 'interpolator missing or not ACTIVE'
+WATCHDOG_SEC = .002
+DEFAULT_CONTROL_RATE_HZ = 125.    # the controller's force (and Stream Motion) update rate
+WRENCH_TRIGGER, FREE_RUN = 'wrench', 'free'
 
 
 def admittance_topic(side, suffix):
@@ -79,7 +96,7 @@ class AdmittanceNode(Node):
         super().__init__(NODE_NAME, **kwargs)
         read_only = ParameterDescriptor(read_only=True)
         self.active_arms = declare_active_arms(self)
-        self.control_rate = float(self.declare_parameter('control_rate_hz', 100., read_only).value)
+        self.control_rate = float(self.declare_parameter('control_rate_hz', DEFAULT_CONTROL_RATE_HZ, read_only).value)
         if not 1. / DT_MAX_SEC <= self.control_rate <= 500.:
             raise ValueError(f'control_rate_hz must be in [{1. / DT_MAX_SEC:g}, 500]')
         deadband = self.declare_parameter('deadband', list(DEFAULT_DEADBAND), read_only).value
@@ -98,12 +115,13 @@ class AdmittanceNode(Node):
             values['regularization'] = self.declare_parameter(
                 f'{side}.{REGULARIZATION_KEY}', DEFAULT_REGULARIZATION).value
             arm.apply_gains(validate_gains(**values))
+            arm.motion_limits = validate_limits(**{key: self.declare_parameter(f'{side}.{key}', default).value
+                                                   for key, default in LIMIT_DEFAULTS.items()})
             arm.axes = self.axes_mask(self.declare_parameter(f'{side}.axes', [True] * 6).value)
             self.arms[side] = arm
 
-        self.target_clients = {subset: JointTargetClient(self, arms=subset)
-                               for subset in [('left',), ('right',), SIDES]
-                               if set(subset).issubset(self.active_arms)}
+        self.clocks = {side: CycleClock(1. / self.control_rate) for side in self.active_arms}
+        self.target_clients = {side: JointTargetClient(self, arms=(side,)) for side in self.active_arms}
         self.limiter_state, self.description, self.model_error = '', '', ''
         self.chain_error, self.next_graph_check = 'waiting for control stack', 0.
         self.reference_error = ''
@@ -138,8 +156,7 @@ class AdmittanceNode(Node):
             'interpolator': self.create_client(GetParameters, f'{INTERPOLATION_NODE}/get_parameters'),
             'limiter': self.create_client(GetParameters, f'{LIMITER_NODE}/get_parameters')}
         self.add_on_set_parameters_callback(self.on_parameters)
-        self.timer = self.create_timer(1. / self.control_rate, self.cycle,
-                                       clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.timer = self.create_timer(WATCHDOG_SEC, self.watchdog, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(
             f'Admittance for {list(self.active_arms)} at {self.control_rate:g} Hz; laws '
             f'{ {s: a.law for s, a in self.arms.items()} }; control points '
@@ -159,7 +176,7 @@ class AdmittanceNode(Node):
         from dual_crx_admittance.runs import new_run_dir
         directory = new_run_dir('admittance')
         self.recorder = Recorder(directory, dict(
-            active_arms=list(self.active_arms), control_rate_hz=self.control_rate,
+            active_arms=list(self.active_arms), control_rate_hz=self.control_rate, trigger=WRENCH_TRIGGER,
             deadband=list(deadband), filter_hz=filter_hz, tare_on_enable=self.tare_on_enable,
             laws={s: a.law for s, a in self.arms.items()},
             control_frames={s: a.control_frame for s, a in self.arms.items()},
@@ -174,7 +191,11 @@ class AdmittanceNode(Node):
             self.get_logger().info(f'{side}: wrench frame {message.header.frame_id!r} '
                                    f'(expected {arm.flange_frame!r})')
         f, t = message.wrench.force, message.wrench.torque
-        arm.wrench((f.x, f.y, f.z, t.x, t.y, t.z), message.header.frame_id, time.monotonic())
+        now = time.monotonic()
+        if arm.wrench((f.x, f.y, f.z, t.x, t.y, t.z), message.header.frame_id, now):
+            stamp = self.clocks[side].update(now)
+            if stamp is not None:
+                self.step(side, stamp, WRENCH_TRIGGER)
 
     def receive_feedback(self, side, message):
         arm, now = self.arms[side], time.monotonic()
@@ -248,7 +269,7 @@ class AdmittanceNode(Node):
         updates = {}
         for parameter in parameters:
             side, _, key = parameter.name.partition('.')
-            if side in self.arms and (key in GAIN_KEYS or key in ('axes', REGULARIZATION_KEY)):
+            if side in self.arms and (key in GAIN_KEYS or key in LIMIT_KEYS or key in ('axes', REGULARIZATION_KEY)):
                 updates.setdefault(side, {})[key] = parameter.value
         accepted = {}
         try:
@@ -261,17 +282,31 @@ class AdmittanceNode(Node):
                     current['regularization'] = values.get(REGULARIZATION_KEY, arm.target_gains.regularization)
                     gains = validate_gains(**current)
                     self.check_spring_limit(gains)
+                limits = None
+                if any(key in LIMIT_KEYS for key in values):
+                    current = arm.motion_limits
+                    limits = validate_limits(**{
+                        'velocity_limit': values.get('velocity_limit', current.velocity),
+                        'acceleration_limit': values.get('acceleration_limit', current.acceleration),
+                        'joint_velocity_limit': values.get('joint_velocity_limit', current.joint_velocity),
+                        'joint_acceleration_limit': values.get('joint_acceleration_limit', current.joint_acceleration)})
                 axes = self.axes_mask(values['axes']) if 'axes' in values else None
-                accepted[side] = (gains, axes)
+                accepted[side] = (gains, limits, axes)
         except (ValueError, TypeError) as exc:
             return SetParametersResult(successful=False, reason=f'{side}: {exc}')
-        for side, (gains, axes) in accepted.items():
+        for side, (gains, limits, axes) in accepted.items():
             arm = self.arms[side]
             if gains is not None:
                 arm.apply_gains(gains)
                 self.get_logger().info(f'{side}: accepted M={gains.mass.tolist()} D={gains.damping.tolist()} '
                                        f'K={gains.stiffness.tolist()} F_sat={gains.spring_force_limit.tolist()} '
                                        f'eps={gains.regularization:g}')
+            if limits is not None:
+                arm.motion_limits = limits        # takes effect from the next cycle
+                self.get_logger().info(
+                    f'{side}: accepted velocity_limit={limits.velocity.tolist()} '
+                    f'acceleration_limit={limits.acceleration.tolist()} joint_velocity_limit={limits.joint_velocity:g} '
+                    f'joint_acceleration_limit={limits.joint_acceleration:g}')
             if axes is not None and not np.array_equal(axes, arm.axes):
                 arm.select_axes(axes)
                 self.get_logger().info(f'{side}: axes {axes.tolist()}; arm disabled, enable again')
@@ -324,10 +359,8 @@ class AdmittanceNode(Node):
 
     # ----- control -----------------------------------------------------------
     def check_chain(self, now):
-        client = self.target_clients[self.active_arms]
-        if not client.available():
-            self.interpolator = None       # re-read after a restart
-            self.chain_error = 'interpolator missing or not ACTIVE'
+        if not all(client.available() for client in self.target_clients.values()):
+            self.interpolator_lost()
             return
         self.request_parameters(now)
         info = self.interpolator
@@ -343,6 +376,15 @@ class AdmittanceNode(Node):
             f'{self.control_rate:g}' if abs(info['input_rate_hz'] - self.control_rate) > 1e-6 else
             'reading collision limiter threshold' if self.force_threshold is None else
             f'{spring}: spring_force_limit must stay below the collision limiter threshold' if spring else '')
+
+    def interpolator_lost(self):
+        self.interpolator = None           # re-read after a restart
+        self.chain_error = INTERPOLATOR_LOST
+
+    def interpolator_active(self):
+        """Last state the interpolator published (cheap: no graph query), checked every cycle."""
+        return all(client.interpolation_state.split(':', 1)[0] == 'ACTIVE'
+                   for client in self.target_clients.values())
 
     def blocked(self):
         return self.model_error or self.chain_error or (
@@ -368,35 +410,42 @@ class AdmittanceNode(Node):
         self.publish_state(now)
         return response
 
-    def cycle(self):
+    def watchdog(self):
+        """Cycles whose force update is overdue, then the slow checks."""
         now = time.monotonic()
+        for side, clock in self.clocks.items():
+            stamp = clock.overdue(now)
+            if stamp is not None:
+                self.step(side, stamp, FREE_RUN)
         if now >= self.next_graph_check:
             self.next_graph_check = now + GRAPH_CHECK_SEC
             self.check_chain(now)
-        blocked = self.blocked()
-        proposals = {}
-        for side, arm in self.arms.items():
-            arm.measure()
-            if not arm.active:
-                continue
-            try:
-                if blocked:
-                    raise ValueError(blocked)
-                candidate = arm.candidate(now)
-                if candidate is not None:
-                    proposals[side] = candidate
-            except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
-                arm.stop(str(exc), fault=True)
-        if proposals:
-            self.publish_targets(proposals)
-            for side, candidate in proposals.items():
-                self.arms[side].commit(candidate)
-                if self.recorder is not None:
-                    self.recorder.row(now, self.arms[side], candidate)
         self.report_faults()
-        self.publish_diagnostics()
         if now >= self.next_state_publish:
             self.publish_state(now)
+
+    def step(self, side, stamp, trigger):
+        """One control cycle of one arm at cycle time `stamp` (monotonic)."""
+        arm = self.arms[side]
+        arm.measure()
+        if arm.active:
+            candidate = None
+            try:
+                if not self.interpolator_active():
+                    self.interpolator_lost()      # at once, not at the next graph check
+                blocked = self.blocked()
+                if blocked:
+                    raise ValueError(blocked)
+                candidate = arm.candidate(stamp)
+            except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                arm.stop(str(exc), fault=True)
+            if candidate is not None:
+                self.publish_target(side, candidate, stamp)
+                arm.commit(candidate)
+                if self.recorder is not None:
+                    self.recorder.row(stamp, arm, candidate, trigger, time.monotonic() - arm.wrench_changed_at)
+        self.report_faults()
+        self.publish_diagnostics(side)
 
     def report_faults(self):
         """Log every new fault once, whichever callback raised it."""
@@ -406,41 +455,49 @@ class AdmittanceNode(Node):
                 self.get_logger().error(f'{side}: fault: {reason}')
             self.reported_fault[side] = reason
 
-    def publish_targets(self, proposals):
-        groups = {}
-        for side in self.active_arms:
-            if side in proposals:
-                groups.setdefault(proposals[side].qdot is not None, []).append(side)
-        for with_velocity, sides in groups.items():
-            subset = tuple(sides)
-            self.target_clients[subset].publish(
-                {s: proposals[s].q for s in subset},
-                {s: proposals[s].qdot for s in subset} if with_velocity else None)
+    def ros_time(self, stamp):
+        """Monotonic time -> builtin_interfaces/Time on this node's (system) clock."""
+        offset = time.monotonic() - stamp
+        return Time(nanoseconds=self.get_clock().now().nanoseconds - int(offset * 1e9)).to_msg()
 
-    def publish_diagnostics(self):
+    def publish_target(self, side, candidate, stamp):
+        self.target_clients[side].publish(
+            {side: candidate.q}, None if candidate.qdot is None else {side: candidate.qdot},
+            stamp=self.ros_time(stamp))
+
+    def publish_diagnostics(self, side):
+        arm = self.arms[side]
         stamp = self.get_clock().now().to_msg()
-        for side, arm in self.arms.items():
-            if arm.control_wrench is not None:
-                message = WrenchStamped()
-                message.header.stamp, message.header.frame_id = stamp, arm.control_frame
-                w = arm.control_wrench
-                message.wrench.force.x, message.wrench.force.y, message.wrench.force.z = map(float, w[:3])
-                message.wrench.torque.x, message.wrench.torque.y, message.wrench.torque.z = map(float, w[3:])
-                self.wrench_publishers[side].publish(message)
-            if arm.active:
-                message = TwistStamped()
-                message.header.stamp, message.header.frame_id = stamp, arm.control_frame
-                v = arm.velocity
-                message.twist.linear.x, message.twist.linear.y, message.twist.linear.z = map(float, v[:3])
-                message.twist.angular.x, message.twist.angular.y, message.twist.angular.z = map(float, v[3:])
-                self.twist_publishers[side].publish(message)
+        if arm.control_wrench is not None:
+            message = WrenchStamped()
+            message.header.stamp, message.header.frame_id = stamp, arm.control_frame
+            w = arm.control_wrench
+            message.wrench.force.x, message.wrench.force.y, message.wrench.force.z = map(float, w[:3])
+            message.wrench.torque.x, message.wrench.torque.y, message.wrench.torque.z = map(float, w[3:])
+            self.wrench_publishers[side].publish(message)
+        if arm.active:
+            message = TwistStamped()
+            message.header.stamp, message.header.frame_id = stamp, arm.control_frame
+            v = arm.velocity
+            message.twist.linear.x, message.twist.linear.y, message.twist.linear.z = map(float, v[:3])
+            message.twist.angular.x, message.twist.angular.y, message.twist.angular.z = map(float, v[3:])
+            self.twist_publishers[side].publish(message)
 
     def status(self, now):
+        arms = {}
+        for side, arm in self.arms.items():
+            clock = self.clocks[side]
+            snapshot = arm.snapshot(now)
+            interval = clock.update_interval()
+            snapshot.update(force_update_ms=None if interval is None else round(interval * 1e3, 2),
+                            cycle_realigned=clock.realigned)
+            if clock.warning():
+                snapshot['warnings'].append(clock.warning())
+            arms[side] = snapshot
         return dict(
             blocked=self.blocked(), reference_error=self.reference_error,
             limiter=self.limiter_state, force_threshold=self.force_threshold,
-            control_rate_hz=self.control_rate,
-            arms={side: arm.snapshot(now) for side, arm in self.arms.items()})
+            control_rate_hz=self.control_rate, arms=arms)
 
     def publish_state(self, now):
         self.next_state_publish = now + STATE_PERIOD_SEC

@@ -8,7 +8,8 @@
 | `src/dual_crx_admittance/law.py` | Gains, filter, deadband, spring saturation, both integrators (no ROS) |
 | `src/dual_crx_admittance/arm.py` | One arm: law, enable (tare), modes, references, IK / joint offset, q̇, joint-limit wall, oscillation check, faults (no ROS) |
 | `src/dual_crx_admittance/reference.py` | Pose and joint reference messages: parse and build |
-| `src/dual_crx_admittance/node.py` | ROS node: topics, services, parameters, chain checks |
+| `src/dual_crx_admittance/cycle_clock.py` | Per-arm cycle times locked to the controller's force updates (no ROS) |
+| `src/dual_crx_admittance/node.py` | ROS node: topics, services, parameters, wrench-triggered cycles, chain checks |
 | `src/dual_crx_admittance/gui.py` | Tk client (separate process) |
 | `src/dual_crx_admittance/sim.py` | Offline contact-stability simulation (one axis) |
 | `src/dual_crx_admittance/sim_joint.py` | Offline 6-DOF comparison of the two laws on the URDF |
@@ -35,9 +36,10 @@ colcon test --packages-select dual_crx_admittance && colcon test-result --verbos
 | `test_reference.py` | Pose and joint reference contracts |
 | `test_arm.py` | Real URDF, both laws: modes, axes, references, q̇ vs q steps, wall, faults, wrist singularity, tare, joint-space oscillation check |
 | `test_sim.py` | Stability boundary vs damping and delay; joint law bound not below the cartesian |
-| `test_node.py` | Services, parameters (law read-only, ε), output grouping, chain checks, references, recording |
+| `test_cycle_clock.py` | Cycle grid under 2 ms arrival jitter, missed updates, phase jumps, free-running, rate mismatch |
+| `test_node.py` | Services, parameters (law read-only, ε), per-arm wrench-triggered cycles, watchdog, chain checks, references, recording |
 | `test_gui.py` | GUI client against a real node; window test opt-in |
-| `test_node_mock.py` | Opt-in: full `dual_crx_control` mock stack with synthetic wrench, both laws |
+| `test_node_mock.py` | Opt-in: full `dual_crx_control` mock stack (`input_rate_hz` 125) with a synthetic wrench published every 2 ms and updated every 8 ms, both laws |
 
 Opt-in tests, from the package folder:
 

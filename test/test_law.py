@@ -6,8 +6,9 @@ from scipy.spatial.transform import Rotation
 
 from dual_crx_admittance.frames import se3_exp, se3_log
 from dual_crx_admittance.law import (
-    ACCELERATION_LIMIT, DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_MASS, MAX_RATE, VELOCITY_LIMIT,
-    LowPass, OscillationDetector, deadband, integrate, spring_force, validate_gains)
+    DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_LIMITS, DEFAULT_MASS, MAX_RATE,
+    SPEED_NORM_LIMIT, VELOCITY_LIMIT, LowPass, OscillationDetector, deadband, integrate, spring_force,
+    validate_gains, validate_limits)
 
 GAINS = validate_gains()
 
@@ -65,16 +66,43 @@ def test_hand_guiding_steady_speed_and_release_stays(axis, input_value, steady):
     np.testing.assert_allclose(settled, offset, atol=1e-10)
 
 
-def test_limits_hold_during_multi_axis_force_and_reversal():
+SLOW = validate_limits([.05, .05, .02, .2, .2, .2], [.2, .2, .2, .5, .5, .5], .3, 1.)
+
+
+@pytest.mark.parametrize('limits', [DEFAULT_LIMITS, SLOW])
+def test_limits_hold_during_multi_axis_force_and_reversal(limits):
     offset, velocity = np.eye(4), np.zeros(6)
+    peak = 0.
     for index in range(300):
         old = velocity.copy()
         force = np.array([500., -300., 200., 5., -8., 9.]) * (1 if index < 150 else -1)
-        offset, velocity = integrate(offset, velocity, force, GAINS, .01)
-        assert np.all(np.abs(velocity) <= VELOCITY_LIMIT + 1e-12)
-        assert np.all(np.abs(velocity - old) <= ACCELERATION_LIMIT * .01 + 1e-12)
-        assert np.linalg.norm(velocity[:3]) <= .1 + 1e-12
-        assert np.linalg.norm(velocity[3:]) <= .5 + 1e-12
+        offset, velocity = integrate(offset, velocity, force, GAINS, .01, limits=limits)
+        assert np.all(np.abs(velocity) <= limits.velocity + 1e-12)
+        assert np.all(np.abs(velocity - old) <= limits.acceleration * .01 + 1e-12)
+        speed = limits.speed_norm()
+        assert np.linalg.norm(velocity[:3]) <= speed[0] + 1e-12
+        assert np.linalg.norm(velocity[3:]) <= speed[1] + 1e-12
+        peak = max(peak, np.linalg.norm(velocity[:3]))
+    assert peak == pytest.approx(limits.speed_norm()[0])        # the cap is reached, not just respected
+
+
+def test_default_limits():
+    np.testing.assert_allclose(DEFAULT_LIMITS.velocity, VELOCITY_LIMIT)
+    assert DEFAULT_LIMITS.speed_norm() == SPEED_NORM_LIMIT == (.25, .5)
+    np.testing.assert_allclose(DEFAULT_LIMITS.acceleration[:3], [.5] * 3)
+
+
+@pytest.mark.parametrize('kwargs,match', [
+    (dict(velocity_limit=[.1] * 5), 'six finite'),
+    (dict(velocity_limit=[0.] + [.1] * 5), 'positive'),
+    (dict(acceleration_limit=[math.nan] * 6), 'six finite'),
+    (dict(joint_velocity_limit=1.5), 'faults above'),
+    (dict(joint_velocity_limit=math.nan), 'faults above'),
+    (dict(joint_acceleration_limit=-1.), 'positive'),
+    (dict(joint_acceleration_limit='a'), 'numbers')])
+def test_invalid_limits_are_rejected(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        validate_limits(**kwargs)
 
 
 @pytest.mark.parametrize('field,value', [('mass', 0.), ('mass', -1.), ('mass', math.nan), ('mass', math.inf),
@@ -206,8 +234,8 @@ def test_gains_blend():
 from dataclasses import replace  # noqa: E402
 
 from dual_crx_admittance.law import (  # noqa: E402
-    DEFAULT_REGULARIZATION, JOINT_ACCELERATION_LIMIT, JOINT_VELOCITY_LIMIT, SPEED_NORM_LIMIT,
-    integrate_joint, singular_value)
+    DEFAULT_REGULARIZATION, JOINT_VELOCITY_LIMIT, integrate_joint,
+    singular_value)
 
 # A well-conditioned, coupled Jacobian (twist = J·q̇), fixed for the linear tests.
 COUPLED = np.eye(6) + .2 * np.random.default_rng(7).standard_normal((6, 6))
@@ -283,22 +311,23 @@ def test_joint_law_is_stable_at_the_rate_limit():
         previous = speed
 
 
+@pytest.mark.parametrize('limits', [DEFAULT_LIMITS, SLOW])
 @pytest.mark.parametrize('scale', [1., .05])         # .05: small transmission -> joint limits bind
-def test_joint_law_limits_hold(scale):
+def test_joint_law_limits_hold(scale, limits):
     jacobian = scale * COUPLED
     q, v = np.zeros(6), np.zeros(6)
     h = .01
     for index in range(300):
         old = v.copy()
         force = np.array([500., -300., 200., 5., -8., 9.]) * (1 if index < 150 else -1)
-        q, v = integrate_joint(q, v, force, GAINS, jacobian, jacobian @ q, h)
+        q, v = integrate_joint(q, v, force, GAINS, jacobian, jacobian @ q, h, limits=limits)
         twist, change = jacobian @ v, jacobian @ (v - old)
-        assert np.all(np.abs(twist) <= VELOCITY_LIMIT + 1e-12)
-        assert np.linalg.norm(twist[:3]) <= SPEED_NORM_LIMIT[0] + 1e-12
-        assert np.linalg.norm(twist[3:]) <= SPEED_NORM_LIMIT[1] + 1e-12
-        assert np.all(np.abs(v) <= JOINT_VELOCITY_LIMIT + 1e-12)
-        assert np.all(np.abs(change) <= ACCELERATION_LIMIT * h + 1e-12)
-        assert np.all(np.abs(v - old) <= JOINT_ACCELERATION_LIMIT * h + 1e-12)
+        assert np.all(np.abs(twist) <= limits.velocity + 1e-12)
+        assert np.linalg.norm(twist[:3]) <= limits.speed_norm()[0] + 1e-12
+        assert np.linalg.norm(twist[3:]) <= limits.speed_norm()[1] + 1e-12
+        assert np.all(np.abs(v) <= limits.joint_velocity + 1e-12)
+        assert np.all(np.abs(change) <= limits.acceleration * h + 1e-12)
+        assert np.all(np.abs(v - old) <= limits.joint_acceleration * h + 1e-12)
 
 
 def test_joint_law_ramp_scales_force():

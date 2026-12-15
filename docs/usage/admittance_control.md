@@ -9,8 +9,28 @@ How to run, tune and feed the admittance node. Formulas:
 ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [law:=joint] [gui:=false] [record:=true]
 ```
 
-The control launch must run with `method:=ruckig`, `input_rate_hz:=100.0` (its defaults)
-and the collision limiter on. Until then the node reports why it cannot enable.
+The control launch must run with `method:=ruckig` (default), `input_rate_hz:=125.0` (not
+its default 100) and the collision limiter on:
+
+```bash
+ros2 launch dual_crx_control dual_arm.launch.py mock:=false rviz:=false input_rate_hz:=125.0
+```
+
+Until then the node reports why it cannot enable.
+
+## Timing
+
+The controller updates its force estimate every 8 ms. Each arm runs one control cycle
+per update, right when the new value arrives (1–2 ms later, mock), and sends its own
+target. Targets are stamped on a grid locked to the updates, so the 2 ms arrival jitter
+does not reach the interpolator. Without a new value (identical values, a dropped
+update) the cycle runs 4 ms late with the last value.
+
+- `control_rate_hz` (default 125) must equal the force update rate and the control
+  launch's `input_rate_hz`. A mismatch with the force rate shows as a warning in the state;
+  one with `input_rate_hz` blocks enable.
+- State per arm: `force_update_ms` (median interval of new force values) and
+  `cycle_realigned` (phase jumps; one at startup is normal).
 
 Without the GUI:
 
@@ -68,8 +88,9 @@ takes the mean wrench of the last 0.5 s as bias and removes it until the next en
 
 ## Tuning
 
-Per arm and axis `[x, y, z, rx, ry, rz]`, in the control point's own axes. Change them
-while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constant.
+Per arm and axis `[x, y, z, rx, ry, rz]`, in the control point's own axes, in
+`config/admittance.yaml`. Change them while running (`ros2 param set`; the GUI has the
+gains): gains blend in with a 0.3 s time constant, limits apply from the next cycle.
 
 | Parameter | Unit (translation / rotation) | Effect |
 | --- | --- | --- |
@@ -78,6 +99,10 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | `stiffness` K | N/m / N·m/rad | Pull back to the reference: offset `F / K`. 0 = no spring |
 | `spring_force_limit` F_sat | N / N·m | Most force the spring applies; beyond it the arm yields |
 | `joint_regularization` ε | – (one value) | Joint law only. Larger: steadier near singularities, less exact elsewhere |
+| `velocity_limit` | m/s / rad/s | Speed cap of the offset per axis; \|v\| and \|ω\| are capped at the largest of their three |
+| `acceleration_limit` | m/s² / rad/s² | Acceleration cap of the offset per axis |
+| `joint_velocity_limit` | rad/s (one value) | Joint law only: per-joint offset speed, at most 1.0 (the arm faults above) |
+| `joint_acceleration_limit` | rad/s² (one value) | Joint law only: per-joint offset acceleration |
 
 | Default | Translation | Rotation |
 | --- | --- | --- |
@@ -87,8 +112,9 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | F_sat | 12 N | 1 N·m |
 | ε (joint law) | 0.02 | |
 | Deadband | 1.5 N | 0.06 N·m |
-| Speed limit | 0.1 m/s | 0.5 rad/s |
-| Acceleration limit | 0.25 m/s² | 1 rad/s² |
+| Speed limit | 0.25 m/s (hand-guiding reduced speed, ISO 10218) | 0.5 rad/s |
+| Acceleration limit | 0.5 m/s² | 1 rad/s² |
+| Joint law, per joint | 0.5 rad/s, 2 rad/s² | |
 
 Rules:
 
@@ -98,8 +124,8 @@ Rules:
 - A 10 N push gives about 0.085 m/s with the defaults.
 - On hardware (left arm, 2026-12-13) translation D = 300–500 N·s/m felt right; D = 1500
   was too heavy. Smaller D is untested.
-- Deadband, filter (second order, 6 Hz), control rate and the speed/acceleration limits need a
-  restart (`config/admittance.yaml`) or a code change.
+- Deadband, filter (second order, 6 Hz) and control rate need a restart.
+- Lowering a speed limit while the arm moves faster brakes it at the acceleration limit.
 
 ## Stability against stiff contact
 
@@ -174,7 +200,7 @@ amplified wrench:
   velocity of the control-point origin and angular velocity, world axes),
   `accelerations` empty.
 
-Send at 100 Hz. Velocities must be exact derivatives of your trajectory, never
+Send at 100–125 Hz. Velocities must be exact derivatives of your trajectory, never
 differences of poses. With velocities the node sends q + q̇ (less lag); without, it
 sends positions only. A stale reference (> 50 ms) holds its last pose; a jump of more
 than 10 mm or 0.05 rad between messages faults the arm.
@@ -196,7 +222,7 @@ contract as `/crx5ia/joint_targets` (an upstream only changes the topic):
 - exactly one point: `positions`, optional `velocities` (exact derivatives),
   `accelerations` and `effort` empty.
 
-Send at 100 Hz. With velocities the node sends q + q̇, without them positions only. A
+Send at 100–125 Hz. With velocities the node sends q + q̇, without them positions only. A
 stale reference (> 50 ms) holds its last joints; a step of more than 0.03 rad on any
 joint between messages faults the arm.
 
@@ -210,7 +236,7 @@ publisher.publish(make_joint_reference({'left': q}, {'left': qdot}))
 | Cause | Result |
 | --- | --- |
 | Disable, axis change | `Disabled` |
-| Limiter not `ARMED`, interpolator not `ACTIVE`, another sender | `Fault` (enabled arms) or enable refused |
+| Limiter not `ARMED`, interpolator not `ACTIVE` (checked every cycle), another sender | `Fault` (enabled arms) or enable refused |
 | Wrench or joint data older than 0.1 s, wrong wrench frame, invalid data | `Fault` |
 | Cartesian law: IK failure (e.g. singularity); either law: joint step or speed above limits | `Fault` |
 | Joint law with an axis locked | Enable refused |
@@ -226,6 +252,7 @@ an explicit enable.
 ## Recording
 
 `record:=true` writes `runs/<time>_admittance/admittance.csv` (one row per arm and
-cycle: law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose, q, q̇; joint
-law also q_ref, Δq, Δq̇, sigma_min), `run.json` (all node parameters at start) and
+cycle: cycle time, trigger (`wrench` or `free`: no new value), wrench age (new value arrived →
+target sent), law, raw wrench, tare, filtered wrench, offset, command/reference/measured pose,
+q, q̇; joint law also q_ref, Δq, Δq̇, sigma_min), `run.json` (all node parameters at start) and
 `params.jsonl` (each accepted parameter change; `time` matches the CSV's time column). Live topics: `/crx5ia/admittance/<side>/wrench_filtered` and `offset_twist`.

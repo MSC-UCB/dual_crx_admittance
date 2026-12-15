@@ -23,12 +23,14 @@ DEFAULT_FILTER_HZ = 6.                                       # second-order Butt
 DEFAULT_REGULARIZATION = .02     # joint law: M_0, D_0, K_0 = ε × the mean rotation M, D, K
 REGULARIZATION_RANGE = (.005, .5)
 
-# Motion limits of the offset Δv. Fixed on purpose: change them in code, not at runtime.
-VELOCITY_LIMIT = np.array([.1, .1, .1, .5, .5, .5])          # m/s, rad/s per axis
-SPEED_NORM_LIMIT = (.1, .5)                                  # |v|, |w|
-ACCELERATION_LIMIT = np.array([.25, .25, .25, 1., 1., 1.])   # m/s², rad/s²
+# Default motion limits of the offset (parameters <side>.velocity_limit, ... ; settable while running).
+# Translation 0.25 m/s: the usual reduced speed for hand guiding (ISO 10218).
+VELOCITY_LIMIT = np.array([.25, .25, .25, .5, .5, .5])       # m/s, rad/s per axis
+SPEED_NORM_LIMIT = (.25, .5)                                 # |v|, |w|: the largest axis limit of each block
+ACCELERATION_LIMIT = np.array([.5, .5, .5, 1., 1., 1.])      # m/s², rad/s²
 # Joint law only: near a singularity a small Cartesian speed can need a large joint speed.
 JOINT_VELOCITY_LIMIT, JOINT_ACCELERATION_LIMIT = .5, 2.      # rad/s, rad/s² per joint offset
+JOINT_VELOCITY_CEILING = 1.          # rad/s: the arm faults above this joint speed (arm.MAX_JOINT_VELOCITY)
 
 DT_MAX_SEC = .05
 EULER_RATIO_LIMIT = .25          # h · max(D/M, sqrt(K/M)) per substep
@@ -103,6 +105,38 @@ def validate_gains(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT
         raise ValueError(f'D/M or sqrt(K/M) above {MAX_RATE:g} 1/s exceeds the integration '
                          'budget; increase M or reduce D/K')
     return gains
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Motion limits of the offset velocity Δv (control-point axes) and, joint law, of Δq̇."""
+    velocity: np.ndarray                 # m/s, rad/s per axis; |v|, |w| are capped at the block's largest
+    acceleration: np.ndarray             # m/s², rad/s² per axis
+    joint_velocity: float = JOINT_VELOCITY_LIMIT
+    joint_acceleration: float = JOINT_ACCELERATION_LIMIT
+
+    def speed_norm(self):
+        return float(np.max(self.velocity[:3])), float(np.max(self.velocity[3:]))
+
+
+def validate_limits(velocity_limit=VELOCITY_LIMIT, acceleration_limit=ACCELERATION_LIMIT,
+                    joint_velocity_limit=JOINT_VELOCITY_LIMIT, joint_acceleration_limit=JOINT_ACCELERATION_LIMIT):
+    velocity, acceleration = six(velocity_limit, 'velocity_limit'), six(acceleration_limit, 'acceleration_limit')
+    if np.any(velocity <= 0) or np.any(acceleration <= 0):
+        raise ValueError('velocity_limit and acceleration_limit must be positive')
+    try:
+        joint_velocity, joint_acceleration = float(joint_velocity_limit), float(joint_acceleration_limit)
+    except (TypeError, ValueError):
+        raise ValueError('joint_velocity_limit and joint_acceleration_limit must be numbers') from None
+    if not 0 < joint_velocity <= JOINT_VELOCITY_CEILING:      # also rejects nan
+        raise ValueError(f'joint_velocity_limit must be in (0, {JOINT_VELOCITY_CEILING:g}] rad/s '
+                         '(the arm faults above that joint speed)')
+    if not 0 < joint_acceleration < math.inf:
+        raise ValueError('joint_acceleration_limit must be positive and finite')
+    return Limits(velocity.copy(), acceleration.copy(), joint_velocity, joint_acceleration)
+
+
+DEFAULT_LIMITS = validate_limits()
 
 
 def deadband(values, width):
@@ -200,7 +234,7 @@ def spring_force(offset, gains):
     return np.clip(gains.stiffness * se3_log(offset), -limit, limit)
 
 
-def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None):
+def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None, limits=DEFAULT_LIMITS):
     """Advance (T_Δ, Δv) by dt with bounded semi-implicit Euler substeps.
 
     Disabled axes get no force, no spring force and no velocity. `ramp` (0..1) scales
@@ -221,14 +255,14 @@ def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None):
         for _ in range(count):
             spring = np.where(mask, spring_force(offset, gains), 0.)
             acceleration = np.clip((ramp * (wrench - spring) - gains.damping * velocity) / gains.mass,
-                                   -ACCELERATION_LIMIT, ACCELERATION_LIMIT)
-            goal = np.clip(velocity + acceleration * h, -VELOCITY_LIMIT, VELOCITY_LIMIT)
-            for start, cap in zip((0, 3), SPEED_NORM_LIMIT):
+                                   -limits.acceleration, limits.acceleration)
+            goal = np.clip(velocity + acceleration * h, -limits.velocity, limits.velocity)
+            for start, cap in zip((0, 3), limits.speed_norm()):
                 block = slice(start, start + 3)
                 goal[block] *= min(1., cap / max(np.linalg.norm(goal[block]), 1e-15))
                 delta = goal[block] - velocity[block]
                 # After the norm projection, re-limit acceleration along the feasible segment.
-                scale = min(1., float(np.min(ACCELERATION_LIMIT[block] * h /
+                scale = min(1., float(np.min(limits.acceleration[block] * h /
                                              np.maximum(np.abs(delta), 1e-15))))
                 velocity[block] += scale * delta
             velocity[~mask] = 0.
@@ -243,14 +277,14 @@ def _scale_to(limit, value):
     return min(1., float(np.min(limit / np.maximum(np.abs(value), 1e-15))))
 
 
-def _velocity_scale(cartesian, joint):
-    scale = min(_scale_to(VELOCITY_LIMIT, cartesian), _scale_to(JOINT_VELOCITY_LIMIT, joint))
-    for start, cap in zip((0, 3), SPEED_NORM_LIMIT):
+def _velocity_scale(cartesian, joint, limits):
+    scale = min(_scale_to(limits.velocity, cartesian), _scale_to(limits.joint_velocity, joint))
+    for start, cap in zip((0, 3), limits.speed_norm()):
         scale = min(scale, _scale_to(cap, np.linalg.norm(cartesian[start:start + 3])))
     return scale
 
 
-def integrate_joint(delta_q, delta_qdot, wrench, gains, jacobian, error, dt, ramp=1.):
+def integrate_joint(delta_q, delta_qdot, wrench, gains, jacobian, error, dt, ramp=1., limits=DEFAULT_LIMITS):
     """Advance the joint offset (Δq, Δq̇) by dt; returns the new (Δq, Δq̇).
 
     jacobian: control-point Jacobian in the control point's own axes (twist = J·q̇),
@@ -291,10 +325,10 @@ def integrate_joint(delta_q, delta_qdot, wrench, gains, jacobian, error, dt, ram
                       h * h * ramp * (J.T @ (tangent[:, None] * J) + epsilon * np.diag(joint_tangent)))
             rhs = mass @ velocity + h * ramp * (J.T @ (wrench - spring) - epsilon * joint_spring)
             goal = np.linalg.solve(matrix, rhs)
-            goal *= _velocity_scale(J @ goal, goal)
+            goal *= _velocity_scale(J @ goal, goal, limits)
             change = goal - velocity
-            velocity = velocity + change * min(_scale_to(ACCELERATION_LIMIT * h, J @ change),
-                                               _scale_to(JOINT_ACCELERATION_LIMIT * h, change))
+            velocity = velocity + change * min(_scale_to(limits.acceleration * h, J @ change),
+                                               _scale_to(limits.joint_acceleration * h, change))
             position = position + h * velocity
             error = error + h * (J @ velocity)
     if not np.isfinite(position).all() or not np.isfinite(velocity).all():
