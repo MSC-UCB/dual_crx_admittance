@@ -9,7 +9,8 @@ Interfaces (all absolute):
        /crx5ia/admittance/state (JSON in std_msgs/String, latched)
        /crx5ia/admittance/<side>/wrench_filtered, /crx5ia/admittance/<side>/offset_twist
   srv  /crx5ia/admittance/<side>/enable (std_srvs/SetBool)
-  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.joint_regularization/.axes
+  par  <side>.mass/.damping/.stiffness/.spring_force_limit/.joint_regularization/.axes,
+       <side>.velocity_limit/.acceleration_limit/.joint_velocity_limit/.joint_acceleration_limit
        (settable while running); <side>.law, <side>.control_frame, tare_on_enable (read-only)
 
 Timing: each arm runs one control cycle per controller force update (every 8 ms), right
@@ -50,7 +51,7 @@ from dual_crx_admittance.arm import CARTESIAN, FAULT, LAWS, ArmAdmittance
 from dual_crx_admittance.cycle_clock import CycleClock
 from dual_crx_admittance.law import (
     DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_MASS, DEFAULT_REGULARIZATION,
-    DEFAULT_SPRING_FORCE_LIMIT, DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains)
+    DEFAULT_LIMITS, DEFAULT_SPRING_FORCE_LIMIT, DEFAULT_STIFFNESS, DT_MAX_SEC, validate_gains, validate_limits)
 from dual_crx_admittance.reference import parse_joint_reference, parse_pose_reference
 
 NAMESPACE, NODE_NAME = '/crx5ia', 'admittance'
@@ -63,6 +64,11 @@ GAIN_KEYS = ('mass', 'damping', 'stiffness', 'spring_force_limit')
 GAIN_DEFAULTS = dict(mass=DEFAULT_MASS, damping=DEFAULT_DAMPING, stiffness=DEFAULT_STIFFNESS,
                      spring_force_limit=DEFAULT_SPRING_FORCE_LIMIT)
 REGULARIZATION_KEY = 'joint_regularization'
+LIMIT_DEFAULTS = dict(velocity_limit=DEFAULT_LIMITS.velocity.tolist(),
+                      acceleration_limit=DEFAULT_LIMITS.acceleration.tolist(),
+                      joint_velocity_limit=DEFAULT_LIMITS.joint_velocity,
+                      joint_acceleration_limit=DEFAULT_LIMITS.joint_acceleration)
+LIMIT_KEYS = tuple(LIMIT_DEFAULTS)
 INTERPOLATOR_PARAMETERS = ('method', 'input_rate_hz', 'acceleration_limit_fraction',
                            'jerk_limit_fraction', 'ruckig_target_timeout')
 GRAPH_CHECK_SEC, STATE_PERIOD_SEC, PARAMETER_TIMEOUT_SEC = .5, .1, 2.
@@ -108,6 +114,8 @@ class AdmittanceNode(Node):
             values['regularization'] = self.declare_parameter(
                 f'{side}.{REGULARIZATION_KEY}', DEFAULT_REGULARIZATION).value
             arm.apply_gains(validate_gains(**values))
+            arm.motion_limits = validate_limits(**{key: self.declare_parameter(f'{side}.{key}', default).value
+                                                   for key, default in LIMIT_DEFAULTS.items()})
             arm.axes = self.axes_mask(self.declare_parameter(f'{side}.axes', [True] * 6).value)
             self.arms[side] = arm
 
@@ -260,7 +268,7 @@ class AdmittanceNode(Node):
         updates = {}
         for parameter in parameters:
             side, _, key = parameter.name.partition('.')
-            if side in self.arms and (key in GAIN_KEYS or key in ('axes', REGULARIZATION_KEY)):
+            if side in self.arms and (key in GAIN_KEYS or key in LIMIT_KEYS or key in ('axes', REGULARIZATION_KEY)):
                 updates.setdefault(side, {})[key] = parameter.value
         accepted = {}
         try:
@@ -273,17 +281,31 @@ class AdmittanceNode(Node):
                     current['regularization'] = values.get(REGULARIZATION_KEY, arm.target_gains.regularization)
                     gains = validate_gains(**current)
                     self.check_spring_limit(gains)
+                limits = None
+                if any(key in LIMIT_KEYS for key in values):
+                    current = arm.motion_limits
+                    limits = validate_limits(**{
+                        'velocity_limit': values.get('velocity_limit', current.velocity),
+                        'acceleration_limit': values.get('acceleration_limit', current.acceleration),
+                        'joint_velocity_limit': values.get('joint_velocity_limit', current.joint_velocity),
+                        'joint_acceleration_limit': values.get('joint_acceleration_limit', current.joint_acceleration)})
                 axes = self.axes_mask(values['axes']) if 'axes' in values else None
-                accepted[side] = (gains, axes)
+                accepted[side] = (gains, limits, axes)
         except (ValueError, TypeError) as exc:
             return SetParametersResult(successful=False, reason=f'{side}: {exc}')
-        for side, (gains, axes) in accepted.items():
+        for side, (gains, limits, axes) in accepted.items():
             arm = self.arms[side]
             if gains is not None:
                 arm.apply_gains(gains)
                 self.get_logger().info(f'{side}: accepted M={gains.mass.tolist()} D={gains.damping.tolist()} '
                                        f'K={gains.stiffness.tolist()} F_sat={gains.spring_force_limit.tolist()} '
                                        f'eps={gains.regularization:g}')
+            if limits is not None:
+                arm.motion_limits = limits        # takes effect from the next cycle
+                self.get_logger().info(
+                    f'{side}: accepted velocity_limit={limits.velocity.tolist()} '
+                    f'acceleration_limit={limits.acceleration.tolist()} joint_velocity_limit={limits.joint_velocity:g} '
+                    f'joint_acceleration_limit={limits.joint_acceleration:g}')
             if axes is not None and not np.array_equal(axes, arm.axes):
                 arm.select_axes(axes)
                 self.get_logger().info(f'{side}: axes {axes.tolist()}; arm disabled, enable again')

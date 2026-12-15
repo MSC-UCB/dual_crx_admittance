@@ -56,10 +56,12 @@ Every control cycle (8 ms; dt = the time between cycle times), in n substeps wit
 
 ```text
 a   = clip((g·(F_ext − sat(K·e, F_sat)) − D·Δv) / M, ±a_max)
-Δv ← clip(Δv + a·h, ±v_max), then |Δv_lin| ≤ 0.1 m/s, |Δv_rot| ≤ 0.5 rad/s
+Δv ← clip(Δv + a·h, ±v_max), then |Δv_lin| ≤ max v_max,lin, |Δv_rot| ≤ max v_max,rot
 T_Δ ← T_Δ · exp(Δv·h)
 ```
 
+- `a_max`, `v_max`: `acceleration_limit`, `velocity_limit` (defaults 0.5 m/s², 1 rad/s²;
+  0.25 m/s, 0.5 rad/s), changeable while running.
 - `g` ramps 0 → 1 over 0.5 s after enable (smoothstep).
 - Locked axes get no force, no spring force and no velocity.
 - `exp`: `R = Exp(φ)`, `p = (I + a[φ]× + b[φ]×²)ρ`, `a = (1 − cos θ)/θ²`, `b = (θ − sin θ)/θ³`.
@@ -104,12 +106,13 @@ M_0 = ε·m_r·I,  D_0 = ε·d_r·I    m_r, d_r, k_r, τ_r: mean rotation M, D, 
 - Integration: every substep is linearly implicit, stable for any positive gains:
   `(M_q + h·D_q + h²·g·K_t)·Δq̇⁺ = M_q·Δq̇ + h·g·(Jᵀ(F_ext − sat(K·e)) − ε·sat(k_r·Δq))`,
   K_t = the unsaturated spring components; then `Δq ← Δq + h·Δq̇`, `e ← e + J·h·Δq̇`.
-- Limits: the cartesian law's speed and acceleration limits on `J·Δq̇`, plus 0.5 rad/s and
-  2 rad/s² per joint. Exceeding one scales the whole velocity (or its change), keeping
+- Limits: the cartesian law's speed and acceleration limits on `J·Δq̇`, plus
+  `joint_velocity_limit` / `joint_acceleration_limit` per joint (0.5 rad/s, 2 rad/s²). Exceeding one scales the whole velocity (or its change), keeping
   the direction.
 - `q̇_cmd` and the steps of `q_cmd` agree exactly.
-- J is held for the cycle; `J̇` terms are neglected (well below the deadband at the
-  speed limits). The law is a local approximation: large motions are not passivity-
+- J is held for the cycle; `J̇` terms are neglected: an inertial error of about M·v²/r
+  (r: radius of the motion), 0.2–0.4 N at 0.1 m/s and 1.3–2.5 N at 0.25 m/s with
+  M = 20 kg, r = 1–0.5 m; comparable to the deadband only in fast curved motion. The law is a local approximation: large motions are not passivity-
   or globally-stability-guaranteed.
 - Joint-limit wall: as for the cartesian law; `Δq` absorbs the reference motion.
 - `sigma_min = √(λ_min(JᵀDJ) / d_r)` measures the weakest direction. It is about 0.35 at

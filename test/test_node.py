@@ -196,6 +196,32 @@ def test_gain_parameters_validated_and_applied(make_node):
     assert node.get_parameter('left.damping').value[0] == 200.
 
 
+def test_motion_limits_change_while_running(make_node, tmp_path):
+    node = make_node(record=True)
+    arm = node.arms['left']
+    np.testing.assert_allclose(arm.motion_limits.velocity[:3], [.25] * 3)       # yaml/declared default
+    assert enable(node, 'left').success
+    cycle(node, 5, forces={'left': (30., 0., 0.)})
+    assert node.set_parameters_atomically([Parameter('left.velocity_limit', value=[.02] * 3 + [.5] * 3),
+                                           Parameter('left.acceleration_limit', value=[5.] * 3 + [1.] * 3)]).successful
+    assert arm.active                                                           # no re-enable needed
+    np.testing.assert_allclose(arm.motion_limits.velocity[:3], [.02] * 3)
+    np.testing.assert_allclose(node.arms['right'].motion_limits.velocity[:3], [.25] * 3)
+    cycle(node, 20, forces={'left': (30., 0., 0.)})
+    assert np.linalg.norm(arm.velocity[:3]) == pytest.approx(.02)
+    left = node.status(time.monotonic())['arms']['left']
+    assert left['velocity_limit'][0] == .02 and left['joint_velocity_limit'] == .5
+    for name, value, match in [('left.velocity_limit', [-.1] * 6, 'positive'),
+                               ('left.acceleration_limit', [1.] * 5, 'six finite'),
+                               ('left.joint_velocity_limit', 2., 'faults above')]:
+        result = node.set_parameters([Parameter(name, value=value)])[0]
+        assert not result.successful and match in result.reason
+    np.testing.assert_allclose(arm.motion_limits.velocity[:3], [.02] * 3)
+    run = next(tmp_path.glob('*_admittance'))
+    lines = [json.loads(line) for line in (run / 'params.jsonl').read_text().splitlines()]
+    assert len(lines) == 1 and set(lines[0]['changes']) == {'left.velocity_limit', 'left.acceleration_limit'}
+
+
 def test_axes_parameter_disables_only_that_arm(make_node):
     node = make_node()
     enable(node, 'left'), enable(node, 'right')

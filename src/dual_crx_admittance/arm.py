@@ -46,8 +46,8 @@ from dual_crx_control.robot.kinematics import CRXKinematics
 from dual_crx_admittance.frames import (
     body_twist, command_body_twist, inverse, pose_difference, se3_log, wrench_at, world_twist)
 from dual_crx_admittance.law import (
-    DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DT_MAX_SEC, LowPass, OscillationDetector, deadband, integrate,
-    integrate_joint, singular_value, smoothstep, validate_gains)
+    DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_LIMITS, DT_MAX_SEC, JOINT_VELOCITY_CEILING, LowPass,
+    OscillationDetector, deadband, integrate, integrate_joint, singular_value, smoothstep, validate_gains)
 
 DISABLED, ENABLING, ENABLED, FAULT = 'Disabled', 'Enabling', 'Enabled', 'Fault'
 FREE, REFERENCE = 'free', 'reference'
@@ -61,7 +61,7 @@ ENABLE_RAMP_SEC, GAIN_SMOOTHING_SEC = .5, .3
 IK_ITERATIONS, IK_BUDGET_SEC, IK_DAMPING = 12, .008, .01
 IK_TOLERANCE = 1e-8             # m, rad: below this the sent q is smooth enough to match q̇
 VELOCITY_DAMPING = 1e-3        # DLS damping of q̇ = J⁺·V: small, so q̇ matches the q steps
-MAX_JOINT_STEP, MAX_JOINT_VELOCITY = .06, 1.0          # rad per cycle, rad/s
+MAX_JOINT_STEP, MAX_JOINT_VELOCITY = .06, JOINT_VELOCITY_CEILING   # rad per cycle, rad/s
 ENABLE_JOINT_SPEED = .02                                # rad/s: joints must be at rest to enable
 ENABLE_REFERENCE_TOLERANCE = (.005, math.radians(3.))   # m, rad between reference and measured pose
 REFERENCE_MAX_STEP = (.01, .05)                         # m, rad between consecutive references
@@ -151,6 +151,7 @@ class ArmAdmittance:
         self.target_timeout = 3. * control_period
         self.force_threshold = None
         self.gains = self.target_gains = validate_gains()
+        self.motion_limits = DEFAULT_LIMITS     # offset speed / acceleration limits (law.Limits)
         self.axes = np.ones(6, dtype=bool)
         self.state, self.error, self.mode = DISABLED, '', None
         self.received_frame = None
@@ -538,7 +539,8 @@ class ArmAdmittance:
         if self.law == JOINT:
             return self.joint_candidate(now, dt, gains, ramp)
         reference_pose, reference_world = self.current_reference(now)
-        offset, velocity = integrate(self.offset, self.velocity, self.effective, gains, dt, ramp, self.axes)
+        offset, velocity = integrate(self.offset, self.velocity, self.effective, gains, dt, ramp, self.axes,
+                                     self.motion_limits)
         pose = reference_pose @ offset
         started = time.monotonic()
         result = self.solver.solve(pose, self.command_q)
@@ -574,7 +576,7 @@ class ArmAdmittance:
         jacobian = control_jacobian(self.model.jacobian(start_q), start_pose)
         error = se3_log(inverse(reference_pose) @ start_pose)
         delta_q, delta_qdot = integrate_joint(self.delta_q, self.delta_qdot, self.effective, gains,
-                                              jacobian, error, dt, ramp)
+                                              jacobian, error, dt, ramp, self.motion_limits)
         q = q_ref + delta_q
         self.check_joint_step(q, dt)
         qdot = qdot_ref + delta_qdot if self.sends_velocity() else None
@@ -633,6 +635,9 @@ class ArmAdmittance:
             target_mass=row(self.target_gains.mass), target_damping=row(self.target_gains.damping),
             target_stiffness=row(self.target_gains.stiffness),
             target_spring_force_limit=row(self.target_gains.spring_force_limit),
+            velocity_limit=row(self.motion_limits.velocity), acceleration_limit=row(self.motion_limits.acceleration),
+            joint_velocity_limit=self.motion_limits.joint_velocity,
+            joint_acceleration_limit=self.motion_limits.joint_acceleration,
             wrench=row(self.control_wrench), effective=row(self.effective),
             tare=row(self.tare_control()), tare_on_enable=self.tare_on_enable,
             velocity=row(self.velocity), offset=row(se3_log(self.offset)) if self.active else None,

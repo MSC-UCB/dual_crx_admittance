@@ -88,8 +88,9 @@ takes the mean wrench of the last 0.5 s as bias and removes it until the next en
 
 ## Tuning
 
-Per arm and axis `[x, y, z, rx, ry, rz]`, in the control point's own axes. Change them
-while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constant.
+Per arm and axis `[x, y, z, rx, ry, rz]`, in the control point's own axes, in
+`config/admittance.yaml`. Change them while running (`ros2 param set`; the GUI has the
+gains): gains blend in with a 0.3 s time constant, limits apply from the next cycle.
 
 | Parameter | Unit (translation / rotation) | Effect |
 | --- | --- | --- |
@@ -98,6 +99,10 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | `stiffness` K | N/m / N·m/rad | Pull back to the reference: offset `F / K`. 0 = no spring |
 | `spring_force_limit` F_sat | N / N·m | Most force the spring applies; beyond it the arm yields |
 | `joint_regularization` ε | – (one value) | Joint law only. Larger: steadier near singularities, less exact elsewhere |
+| `velocity_limit` | m/s / rad/s | Speed cap of the offset per axis; \|v\| and \|ω\| are capped at the largest of their three |
+| `acceleration_limit` | m/s² / rad/s² | Acceleration cap of the offset per axis |
+| `joint_velocity_limit` | rad/s (one value) | Joint law only: per-joint offset speed, at most 1.0 (the arm faults above) |
+| `joint_acceleration_limit` | rad/s² (one value) | Joint law only: per-joint offset acceleration |
 
 | Default | Translation | Rotation |
 | --- | --- | --- |
@@ -107,8 +112,9 @@ while running (GUI or `ros2 param set`); they blend in with a 0.3 s time constan
 | F_sat | 12 N | 1 N·m |
 | ε (joint law) | 0.02 | |
 | Deadband | 1.5 N | 0.06 N·m |
-| Speed limit | 0.1 m/s | 0.5 rad/s |
-| Acceleration limit | 0.25 m/s² | 1 rad/s² |
+| Speed limit | 0.25 m/s (hand-guiding reduced speed, ISO 10218) | 0.5 rad/s |
+| Acceleration limit | 0.5 m/s² | 1 rad/s² |
+| Joint law, per joint | 0.5 rad/s, 2 rad/s² | |
 
 Rules:
 
@@ -118,8 +124,8 @@ Rules:
 - A 10 N push gives about 0.085 m/s with the defaults.
 - On hardware (left arm, 2026-12-13) translation D = 300–500 N·s/m felt right; D = 1500
   was too heavy. Smaller D is untested.
-- Deadband, filter (second order, 6 Hz), control rate and the speed/acceleration limits need a
-  restart (`config/admittance.yaml`) or a code change.
+- Deadband, filter (second order, 6 Hz) and control rate need a restart.
+- Lowering a speed limit while the arm moves faster brakes it at the acceleration limit.
 
 ## Stability against stiff contact
 

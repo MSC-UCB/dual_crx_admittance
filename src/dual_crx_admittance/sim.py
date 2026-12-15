@@ -17,7 +17,8 @@ import math
 
 import numpy as np
 
-from dual_crx_admittance.law import DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, LowPass, deadband, integrate, validate_gains
+from dual_crx_admittance.law import (
+    DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_LIMITS, LowPass, deadband, integrate, validate_gains)
 
 X_ONLY = np.array([True, False, False, False, False, False])
 
@@ -157,8 +158,9 @@ def main(argv=None):
             file.write(f"{r['delay']},{r['mass']},{r['damping']},{r['simulated']:.1f},{r['linear']:.1f},{r['rule']:.1f}\n")
     lines = ['# Admittance contact stability (offline)', '',
              f'Hand force {args.hand_force:g} N into a one-sided wall; plant = pure delay T; force '
-             f'estimate every 8 ms; second-order {SimConfig().filter_hz:g} Hz filter, 1.5 N deadband, 10 ms control, law limits '
-             '(0.1 m/s, 0.25 m/s²). Critical K_e: smallest wall stiffness that still oscillates '
+             f'estimate every 8 ms; second-order {SimConfig().filter_hz:g} Hz filter, 1.5 N deadband, 10 ms control, '
+             f'law limits ({DEFAULT_LIMITS.velocity[0]:g} m/s, {DEFAULT_LIMITS.acceleration[0]:g} m/s²). '
+             'Critical K_e: smallest wall stiffness that still oscillates '
              '(> 0.2 mm peak-to-peak and reversing) in the last 3 s of 10 s.', '',
              '| T [s] | M [kg] | D [N s/m] | K_e crit, sim [N/m] | linear [N/m] | πD/(2T) [N/m] | sim / linear |',
              '| --- | --- | --- | --- | --- | --- | --- |']
