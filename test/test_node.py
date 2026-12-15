@@ -46,6 +46,7 @@ def make_node(description, tmp_path, monkeypatch):
             arm.force_threshold = 20.
         node.sent = []
         for client in node.target_clients.values():
+            client.interpolation_state = 'ACTIVE'
             client.publish = lambda commands, velocities=None, stamp=None: node.sent.append(
                 (commands, velocities, stamp))
         nodes.append(node)
@@ -250,6 +251,20 @@ def test_interpolator_deviation_faults(make_node):
     time.sleep(.12)
     node.receive_interpolated(message)
     assert node.arms['left'].state == 'Fault'
+
+
+def test_interpolator_stop_faults_on_the_next_cycle(make_node):
+    node = make_node()
+    assert enable(node, 'left').success and enable(node, 'right').success
+    cycle(node, 2)
+    sent = len(node.sent)
+    for client in node.target_clients.values():
+        client.interpolation_state = 'STOPPING: left contact stop STOP'
+    cycle(node)                                   # graph check is off (next_graph_check = inf)
+    assert len(node.sent) == sent                 # nothing integrated or sent after the stop
+    for arm in node.arms.values():
+        assert arm.state == 'Fault' and 'not ACTIVE' in arm.error
+    assert 'not ACTIVE' in enable(node, 'left').message
 
 
 @pytest.mark.parametrize('info,match', [

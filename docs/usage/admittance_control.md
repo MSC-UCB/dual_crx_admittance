@@ -236,7 +236,7 @@ publisher.publish(make_joint_reference({'left': q}, {'left': qdot}))
 | Cause | Result |
 | --- | --- |
 | Disable, axis change | `Disabled` |
-| Limiter not `ARMED`, interpolator not `ACTIVE`, another sender | `Fault` (enabled arms) or enable refused |
+| Limiter not `ARMED`, interpolator not `ACTIVE` (checked every cycle), another sender | `Fault` (enabled arms) or enable refused |
 | Wrench or joint data older than 0.1 s, wrong wrench frame, invalid data | `Fault` |
 | Cartesian law: IK failure (e.g. singularity); either law: joint step or speed above limits | `Fault` |
 | Joint law with an axis locked | Enable refused |

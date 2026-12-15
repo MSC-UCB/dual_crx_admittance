@@ -72,6 +72,7 @@ LIMIT_KEYS = tuple(LIMIT_DEFAULTS)
 INTERPOLATOR_PARAMETERS = ('method', 'input_rate_hz', 'acceleration_limit_fraction',
                            'jerk_limit_fraction', 'ruckig_target_timeout')
 GRAPH_CHECK_SEC, STATE_PERIOD_SEC, PARAMETER_TIMEOUT_SEC = .5, .1, 2.
+INTERPOLATOR_LOST = 'interpolator missing or not ACTIVE'
 WATCHDOG_SEC = .002
 DEFAULT_CONTROL_RATE_HZ = 125.    # the controller's force (and Stream Motion) update rate
 WRENCH_TRIGGER, FREE_RUN = 'wrench', 'free'
@@ -359,8 +360,7 @@ class AdmittanceNode(Node):
     # ----- control -----------------------------------------------------------
     def check_chain(self, now):
         if not all(client.available() for client in self.target_clients.values()):
-            self.interpolator = None       # re-read after a restart
-            self.chain_error = 'interpolator missing or not ACTIVE'
+            self.interpolator_lost()
             return
         self.request_parameters(now)
         info = self.interpolator
@@ -376,6 +376,15 @@ class AdmittanceNode(Node):
             f'{self.control_rate:g}' if abs(info['input_rate_hz'] - self.control_rate) > 1e-6 else
             'reading collision limiter threshold' if self.force_threshold is None else
             f'{spring}: spring_force_limit must stay below the collision limiter threshold' if spring else '')
+
+    def interpolator_lost(self):
+        self.interpolator = None           # re-read after a restart
+        self.chain_error = INTERPOLATOR_LOST
+
+    def interpolator_active(self):
+        """Last state the interpolator published (cheap: no graph query), checked every cycle."""
+        return all(client.interpolation_state.split(':', 1)[0] == 'ACTIVE'
+                   for client in self.target_clients.values())
 
     def blocked(self):
         return self.model_error or self.chain_error or (
@@ -422,6 +431,8 @@ class AdmittanceNode(Node):
         if arm.active:
             candidate = None
             try:
+                if not self.interpolator_active():
+                    self.interpolator_lost()      # at once, not at the next graph check
                 blocked = self.blocked()
                 if blocked:
                     raise ValueError(blocked)
