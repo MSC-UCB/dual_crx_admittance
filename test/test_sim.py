@@ -5,6 +5,7 @@ import pytest
 
 from dual_crx_admittance.sim import (
     SimConfig, critical_stiffness, linear_critical_stiffness, main, oscillation, simulate, stable)
+from dual_crx_admittance.sim_joint import critical_contact, make_gains
 
 
 def test_linear_prediction_tends_to_the_massless_rule():
@@ -34,7 +35,6 @@ def test_cli_writes_a_run_folder(tmp_path):
 
 
 def test_joint_law_contact_boundary_not_below_the_cartesian_law(description):
-    from dual_crx_admittance.sim_joint import critical_contact, make_gains
     gains = make_gains(damping=[100.] * 3 + [30.] * 3)
     cartesian = critical_contact(description, 'cartesian', gains, .14, iterations=5)
     joint = critical_contact(description, 'joint', gains, .14, iterations=5)

@@ -2,7 +2,8 @@
 
 Both laws run inside ArmAdmittance exactly as on the robot (filter, deadband, limits,
 wall, faults). The arm is kinematic: the measured joints are the command after a pure
-delay T (0 = ideal tracking). The force estimate updates every 8 ms, control every 10 ms.
+delay T (0 = ideal tracking). The force estimate updates every 8 ms; the simulated
+control runs every 10 ms (the real node runs once per force update, every 8 ms).
 
 Studies:
   S1  free push at HOME (K = 0 and K > 0, then release): trajectory difference between laws
@@ -12,6 +13,7 @@ Studies:
 """
 import argparse
 from dataclasses import replace
+from functools import lru_cache
 import json
 import math
 import time
@@ -20,10 +22,28 @@ import numpy as np
 
 from dual_crx_admittance.arm import FAULT, ArmAdmittance, control_jacobian
 from dual_crx_admittance.law import singular_value, validate_gains
+from dual_crx_admittance.sim import bisect_stiffness, settled
 
 FORCE_PERIOD, CONTROL_PERIOD, DT = .008, .01, .001
-# Same well-conditioned pose as the tests (degrees).
+# A well-conditioned pose inside the joint limits (the tests use the same one).
 HOME = np.radians([0., 10., -20., 0., -60., 0.])
+
+
+def load_description(**mappings):
+    """URDF of the dual-arm cell from dual_crx_control (xacro arguments as keywords)."""
+    from pathlib import Path
+    import xacro
+    from ament_index_python.packages import get_package_share_directory
+    path = Path(get_package_share_directory('dual_crx_control')) / 'urdf' / 'dual_crx.urdf.xacro'
+    return xacro.process_file(str(path), mappings=mappings).toxml()
+
+
+@lru_cache(maxsize=None)
+def control_model(description):
+    """Kinematics of the left arm's control point."""
+    arm = ArmAdmittance('left')
+    arm.configure(description)
+    return arm.model
 
 
 def flange_wrench(arm, control):
@@ -140,26 +160,12 @@ def contact(description, law, gains, stiffness, delay=.14, hand=10., wall=.005, 
 
 def contact_stable(description, law, gains, stiffness, delay, threshold=2e-4, window=3.):
     trace, alive = contact(description, law, gains, stiffness, delay)
-    if not alive:
-        return False
-    tail = trace[trace[:, 0] >= trace[-1, 0] - window, 1]
-    steps = np.diff(tail)
-    signs = np.sign(steps[np.abs(steps) > 1e-9])
-    return float(np.ptp(tail)) < threshold or int(np.count_nonzero(np.diff(signs))) == 0
+    return alive and settled(trace[:, 0], trace[:, 1], threshold, window)
 
 
 def critical_contact(description, law, gains, delay, low=150., high=3e4, iterations=9):
-    if not contact_stable(description, law, gains, low, delay):
-        return low
-    if contact_stable(description, law, gains, high, delay):
-        return high
-    for _ in range(iterations):
-        middle = math.sqrt(low * high)
-        if contact_stable(description, law, gains, middle, delay):
-            low = middle
-        else:
-            high = middle
-    return math.sqrt(low * high)
+    """Smallest wall stiffness that oscillates (or faults the arm)."""
+    return bisect_stiffness(lambda k: contact_stable(description, law, gains, k, delay), low, high, iterations)
 
 
 # ----- S3 ---------------------------------------------------------------------------
@@ -170,21 +176,17 @@ def sigma_at(model, q, gains):
 
 def singular_sweep(description, gains, joint=4, degrees=np.arange(-60., 0.5, 1.)):
     """sigma_min while one joint of HOME moves (default J5 towards 0)."""
-    arm = ArmAdmittance('left')
-    arm.configure(description)
     rows = []
     for value in degrees:
         q = HOME.copy()
         q[joint] = math.radians(value)
-        rows.append((float(value), sigma_at(arm.model, q, gains)))
+        rows.append((float(value), sigma_at(control_model(description), q, gains)))
     return rows
 
 
 def search_singular(description, gains, samples=4000, seed=0):
     """Random search inside the joint limits (5° margin) for the smallest sigma_min."""
-    arm = ArmAdmittance('left')
-    arm.configure(description)
-    model = arm.model
+    model = control_model(description)
     rng = np.random.default_rng(seed)
     lower, upper = model.lower + math.radians(5.), model.upper - math.radians(5.)
     lower[:3], upper[:3] = np.maximum(lower[:3], -1.5), np.minimum(upper[:3], 1.5)
@@ -199,10 +201,8 @@ def search_singular(description, gains, samples=4000, seed=0):
 
 def weakest_push(description, law, gains, q0, magnitude=(10., 1.), duration=2.):
     """Push along the Cartesian image of the weakest joint direction; report speeds and faults."""
-    arm = ArmAdmittance('left')
-    arm.configure(description)
-    pose = arm.model.fk(q0)
-    J = control_jacobian(arm.model.jacobian(q0), pose)
+    model = control_model(description)
+    J = control_jacobian(model.jacobian(q0), model.fk(q0))
     weighted = J.T @ (gains.damping[:, None] * J)
     direction = J @ np.linalg.eigh(weighted)[1][:, 0]
     norm_linear, norm_angular = np.linalg.norm(direction[:3]), np.linalg.norm(direction[3:])
@@ -263,7 +263,7 @@ def main(argv=None):
     for name, q0 in cases.items():
         for law, eps in [('cartesian', None)] + [('joint', e) for e in args.regularizations]:
             gains = make_gains(eps)
-            row = dict(case=name, sigma=sigma_at(_model(description), q0, gains),
+            row = dict(case=name, sigma=sigma_at(control_model(description), q0, gains),
                        regularization=eps, **weakest_push(description, law, gains, q0))
             s3['pushes'].append(row)
             print('S3', row, flush=True)
@@ -284,25 +284,6 @@ def main(argv=None):
     plot(directory, traces, sweep, args.regularizations)
     print(f'Wrote {directory}')
     return directory
-
-
-_MODELS = {}
-
-
-def _model(description):
-    if description not in _MODELS:
-        arm = ArmAdmittance('left')
-        arm.configure(description)
-        _MODELS[description] = arm.model
-    return _MODELS[description]
-
-
-def load_description():
-    import xacro
-    from pathlib import Path
-    from ament_index_python.packages import get_package_share_directory
-    path = Path(get_package_share_directory('dual_crx_control')) / 'urdf' / 'dual_crx.urdf.xacro'
-    return xacro.process_file(str(path)).toxml()
 
 
 def write_summary(directory, report):

@@ -13,11 +13,11 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
 
-from dual_crx_control.robot.joint_config import JOINT_NAMES, SIDES
+from dual_crx_control.robot.joint_config import JOINT_NAMES
 
 from dual_crx_admittance.frames import se3_exp
 from dual_crx_admittance.node import DEFAULT_CONTROL_RATE_HZ, AdmittanceNode
-from dual_crx_admittance.reference import make_pose_reference
+from dual_crx_admittance.reference import make_joint_reference, make_pose_reference
 
 
 def joint_state(side, q):
@@ -339,8 +339,6 @@ def test_reference_pose_moves_the_command(make_node):
 
 
 # ----- joint law -----------------------------------------------------------------------
-from dual_crx_admittance.reference import make_joint_reference  # noqa: E402
-
 JOINT_LEFT = {'active_arms': ['left'], 'left.law': 'joint'}
 
 

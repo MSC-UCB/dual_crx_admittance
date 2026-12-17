@@ -1,11 +1,20 @@
 # Control law
 
-Six-vectors are `[x, y, z, rx, ry, rz]` in the control point's own axes; M, D, K are
-diagonal. Code: [law.py](../../src/dual_crx_admittance/law.py),
-[arm.py](../../src/dual_crx_admittance/arm.py), [frames.py](../../src/dual_crx_admittance/frames.py).
+The arm takes positions only, so the law turns force into motion (admittance): the
+measured force moves an *offset* from the reference, and the reference plus the offset
+is sent to the arm.
 
-Two laws share the force input, M, D, K, the limits and the stability bound. Each arm
-uses one, fixed at start (`law`):
+Code: [law.py](../../src/dual_crx_admittance/law.py) (the laws),
+[arm.py](../../src/dual_crx_admittance/arm.py) (one arm around a law),
+[frames.py](../../src/dual_crx_admittance/frames.py) (SE(3) helpers).
+
+Notation: six-vectors are `[x, y, z, rx, ry, rz]` in the control point's own axes.
+M, D, K (mass, damping, stiffness) are diagonal. `h` is the integration substep.
+
+## The two laws
+
+Both share the force input, M, D, K, the limits and the stability bound. Each arm uses
+one, fixed at start (`law`):
 
 | | `cartesian` (default) | `joint` |
 | --- | --- | --- |
@@ -13,14 +22,23 @@ uses one, fixed at start (`law`):
 | Command | `IK(x_ref · T_Δ)` | `q_ref + Δq` (no IK) |
 | Reference | Pose (`pose_reference`) | Joints (`joint_reference`) |
 | Near a singularity | IK or joint-speed fault | Keeps working; weak directions get stiffer |
-| Compliance in normal poses | Exact | Within about 6 % at `ε = 0.02` (see below) |
+| Compliance in normal poses | Exact | Within about 6 % at `ε = 0.02` ([comparison](#comparison-with-the-cartesian-law)) |
 | Axis locking | Yes | No: all six axes |
 
-Sections up to "Joint targets" describe the `cartesian` law; "Joint law" the other.
+## Force input
 
-## Model
+Both laws. From the flange wrench (f, τ) to the admittance input `F_ext`, in order:
 
-The arm takes positions only, so the law turns force into motion (admittance):
+1. Low-pass, second-order Butterworth, 6 Hz (`ÿ + √2·ω·ẏ + ω²·y = ω²·u`), stepped
+   exactly over the actual sample interval with the sample held. It passes 36 % at
+   9.6 Hz, where the arm's structural mode shows in the force estimate.
+2. Move to the control point (R, r: its orientation and origin in the flange frame):
+   `f_C = Rᵀ f`, `τ_C = Rᵀ (τ − r × f)`.
+3. Deadband per component: `F_ext = sign(y)·max(|y| − d, 0)`.
+
+## Cartesian law
+
+### Model
 
 ```text
 x_cmd = x_ref · T_Δ                        x_ref: reference (or pose at enable)
@@ -38,18 +56,7 @@ T_Δ  ← T_Δ · exp(Δv·h)
 F_sat. The command is integrated, not the measured pose: feeding back the measured pose
 would put the ~0.1 s servo lag inside the loop.
 
-## Force input
-
-From the flange wrench (f, τ) to the admittance input, in order:
-
-1. Low-pass, second-order Butterworth, 6 Hz (`ÿ + √2·ω·ẏ + ω²·y = ω²·u`), stepped exactly
-   over the actual sample interval with the sample held. It passes 36 % at 9.6 Hz, where
-   the arm's structural mode shows in the force estimate.
-2. Move to the control point (R, r: its orientation and origin in the flange frame):
-   `f_C = Rᵀ f`, `τ_C = Rᵀ (τ − r × f)`.
-3. Deadband per component: `F_ext = sign(y)·max(|y| − d, 0)`.
-
-## Integration
+### Integration
 
 Every control cycle (8 ms; dt = the time between cycle times), in n substeps with
 `h·max(D/M, √(K/M)) ≤ 0.25`:
@@ -64,9 +71,10 @@ T_Δ ← T_Δ · exp(Δv·h)
   0.25 m/s, 0.5 rad/s), changeable while running.
 - `g` ramps 0 → 1 over 0.5 s after enable (smoothstep).
 - Locked axes get no force, no spring force and no velocity.
-- `exp`: `R = Exp(φ)`, `p = (I + a[φ]× + b[φ]×²)ρ`, `a = (1 − cos θ)/θ²`, `b = (θ − sin θ)/θ³`.
+- `exp`: `R = Exp(φ)`, `p = (I + a[φ]× + b[φ]×²)ρ`, `a = (1 − cos θ)/θ²`,
+  `b = (θ − sin θ)/θ³`.
 
-## Joint targets
+### Joint targets
 
 - Position: damped least-squares IK of x_cmd to 1e-8 m / 1e-8 rad, seeded with the last
   solution (keeps the arm configuration of the enable pose).
@@ -86,8 +94,11 @@ T_Δ ← T_Δ · exp(Δv·h)
 
 ## Joint law
 
-Same M, D, K (Cartesian, control-point axes), mapped to the joints with the control-point
-Jacobian J (control-point axes, at the command at the start of each cycle):
+### Model
+
+Same M, D, K (Cartesian, control-point axes), mapped to the joints with the
+control-point Jacobian J (control-point axes, at the command at the start of each
+cycle):
 
 ```text
 q_cmd = q_ref + Δq,   q̇_cmd = q̇_ref + Δq̇
@@ -103,23 +114,29 @@ M_0 = ε·m_r·I,  D_0 = ε·d_r·I    m_r, d_r, k_r, τ_r: mean rotation M, D, 
   barely change; the regularization only adds mass, damping and stiffness, so the
   contact bound below is not lowered.
 - With K = 0 the joint spring is 0 too: the arm stays where it is released.
-- Integration: every substep is linearly implicit, stable for any positive gains:
+- `sigma_min = √(λ_min(JᵀDJ) / d_r)` measures the weakest direction. It is about 0.35 at
+  `[0, 10, −20, 0, −60, 0]°` and goes to 0 at singularities, e.g. J5 = 0 (wrist). Below
+  `√ε` the state reports a warning.
+
+### Integration and joint targets
+
+- Every substep is linearly implicit, stable for any positive gains:
   `(M_q + h·D_q + h²·g·K_t)·Δq̇⁺ = M_q·Δq̇ + h·g·(Jᵀ(F_ext − sat(K·e)) − ε·sat(k_r·Δq))`,
   K_t = the unsaturated spring components; then `Δq ← Δq + h·Δq̇`, `e ← e + J·h·Δq̇`.
 - Limits: the cartesian law's speed and acceleration limits on `J·Δq̇`, plus
-  `joint_velocity_limit` / `joint_acceleration_limit` per joint (0.5 rad/s, 2 rad/s²). Exceeding one scales the whole velocity (or its change), keeping
-  the direction.
+  `joint_velocity_limit` / `joint_acceleration_limit` per joint (0.5 rad/s, 2 rad/s²).
+  Exceeding one scales the whole velocity (or its change), keeping the direction.
 - `q̇_cmd` and the steps of `q_cmd` agree exactly.
+- Joint-limit wall: as for the cartesian law; `Δq` absorbs the reference motion.
 - J is held for the cycle; `J̇` terms are neglected: an inertial error of about M·v²/r
   (r: radius of the motion), 0.2–0.4 N at 0.1 m/s and 1.3–2.5 N at 0.25 m/s with
-  M = 20 kg, r = 1–0.5 m; comparable to the deadband only in fast curved motion. The law is a local approximation: large motions are not passivity-
-  or globally-stability-guaranteed.
-- Joint-limit wall: as for the cartesian law; `Δq` absorbs the reference motion.
-- `sigma_min = √(λ_min(JᵀDJ) / d_r)` measures the weakest direction. It is about 0.35 at
-  `[0, 10, −20, 0, −60, 0]°` and goes to 0 at singularities, e.g. J5 = 0 (wrist). Below `√ε` the
-  state reports a warning.
+  M = 20 kg, r = 1–0.5 m; comparable to the deadband only in fast curved motion.
+- The law is a local approximation: large motions are not passivity- or
+  globally-stability-guaranteed.
 
-Offline comparison (`admittance_sim_joint.py`, default gains, ε = 0.02):
+### Comparison with the cartesian law
+
+Offline (`admittance_sim_joint.py`, default gains, ε = 0.02):
 
 | Case | Result |
 | --- | --- |
@@ -128,13 +145,16 @@ Offline comparison (`admittance_sim_joint.py`, default gains, ε = 0.02):
 | J5 = −2° or exactly singular, push along the weakest direction | Keeps working, peak q̇ ≤ 0.08 rad/s; the cartesian law faults (IK) |
 | Time per cycle | 0.24 ms (cartesian 0.34 ms) |
 
-Hardware (left arm, 2026-12-14): hand guiding like the cartesian law; pushed through
-J5 = 0 without a fault once the oscillation check moved to joint torques (the flange
-wrench is FANUC's J⁻ᵀ·τ estimate and grows ∝ 1/σ near a singularity, Jᵀ·W does not).
-Rotation inertia 2 kg·m² works with K > 0 (80 N·m/rad, D 20); without K it shakes
-about twice as much as 3 kg·m² / D 60, below the oscillation check.
+Hardware (left arm, 2026-12-14):
 
-## Stability
+- Hand guiding feels like the cartesian law.
+- Pushed through J5 = 0 without a fault once the oscillation check moved to joint
+  torques (the flange wrench is FANUC's J⁻ᵀ·τ estimate and grows ∝ 1/σ near a
+  singularity, Jᵀ·W does not).
+- Rotation inertia 2 kg·m² works with K > 0 (80 N·m/rad, D 20); without K it shakes
+  about twice as much as 3 kg·m² / D 60, below the oscillation check.
+
+## Stability against contact
 
 With the arm as a pure delay T against a contact of stiffness K_e, the loop is
 
@@ -145,4 +165,5 @@ L(s) = K_e · e^(−sT) / (s·(M·s + D))
 It loses stability where `atan(Mω/D) + ωT = π/2` at the crossover, i.e.
 `K_e,crit = ω·√(M²ω² + D²)`, about `(π/2)·D/T` for small M. Mass only adds phase lag.
 The simulation with filter, sampling, deadband and limits lands within about 15 % of
-this.
+this. Numbers for the default gains:
+[Stiff contact](../usage/admittance_control.md#stiff-contact).

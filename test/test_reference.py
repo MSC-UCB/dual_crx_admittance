@@ -6,7 +6,8 @@ from geometry_msgs.msg import Transform, Twist
 from trajectory_msgs.msg import MultiDOFJointTrajectoryPoint
 
 from dual_crx_admittance.frames import se3_exp
-from dual_crx_admittance.reference import make_pose_reference, parse_pose_reference
+from dual_crx_admittance.reference import (
+    make_joint_reference, make_pose_reference, parse_joint_reference, parse_pose_reference)
 
 FRAMES = {'left': 'left_tcp', 'right': 'right_tcp'}
 POSE = se3_exp([.4, .2, .6, .3, -.2, .1])
@@ -51,8 +52,6 @@ def test_rejects_messages_outside_the_contract(change, match):
 
 
 # ----- joint reference ---------------------------------------------------------------
-from dual_crx_admittance.reference import make_joint_reference, parse_joint_reference  # noqa: E402
-
 Q = np.radians([1., 2., 3., 4., 5., 6.])
 
 

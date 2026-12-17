@@ -66,14 +66,6 @@ def pose_vector(pose):
     return np.concatenate((pose[:3, 3], Rotation.from_matrix(pose[:3, :3]).as_rotvec()))
 
 
-def is_pose(pose, tolerance=1e-6):
-    pose = np.asarray(pose, dtype=float)
-    return (pose.shape == (4, 4) and np.isfinite(pose).all()
-            and np.allclose(pose[3], [0., 0., 0., 1.])
-            and np.allclose(pose[:3, :3].T @ pose[:3, :3], np.eye(3), atol=tolerance)
-            and abs(np.linalg.det(pose[:3, :3]) - 1.) < tolerance)
-
-
 def wrench_at(wrench, rotation, offset):
     """Move a wrench from frame F to frame C.
 

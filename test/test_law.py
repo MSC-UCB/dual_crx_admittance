@@ -1,3 +1,4 @@
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -6,9 +7,9 @@ from scipy.spatial.transform import Rotation
 
 from dual_crx_admittance.frames import se3_exp, se3_log
 from dual_crx_admittance.law import (
-    DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_LIMITS, DEFAULT_MASS, MAX_RATE,
-    SPEED_NORM_LIMIT, VELOCITY_LIMIT, LowPass, OscillationDetector, deadband, integrate, spring_force,
-    validate_gains, validate_limits)
+    DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_LIMITS, DEFAULT_MASS, DEFAULT_REGULARIZATION,
+    JOINT_VELOCITY_LIMIT, MAX_RATE, VELOCITY_LIMIT, LowPass, OscillationDetector, deadband, integrate,
+    integrate_joint, singular_value, spring_force, validate_gains, validate_limits)
 
 GAINS = validate_gains()
 
@@ -88,7 +89,7 @@ def test_limits_hold_during_multi_axis_force_and_reversal(limits):
 
 def test_default_limits():
     np.testing.assert_allclose(DEFAULT_LIMITS.velocity, VELOCITY_LIMIT)
-    assert DEFAULT_LIMITS.speed_norm() == SPEED_NORM_LIMIT == (.25, .5)
+    assert DEFAULT_LIMITS.speed_norm() == (.25, .5)
     np.testing.assert_allclose(DEFAULT_LIMITS.acceleration[:3], [.5] * 3)
 
 
@@ -227,16 +228,12 @@ def test_gains_blend():
     a, b = validate_gains(), validate_gains(mass=[40.] * 6, damping=[200.] * 6)
     mixed = a.blend(b, .25)
     np.testing.assert_allclose(mixed.mass[:3], [25.] * 3)
-    assert not mixed.equals(a) and a.blend(b, 1.).equals(b)
+    np.testing.assert_allclose(mixed.damping[:3], [125.] * 3)
+    for blended, target in zip(a.blend(b, 1.).as_tuple(), b.as_tuple()):
+        np.testing.assert_array_equal(blended, target)
 
 
 # ----- joint law ---------------------------------------------------------------------
-from dataclasses import replace  # noqa: E402
-
-from dual_crx_admittance.law import (  # noqa: E402
-    DEFAULT_REGULARIZATION, JOINT_VELOCITY_LIMIT, integrate_joint,
-    singular_value)
-
 # A well-conditioned, coupled Jacobian (twist = J·q̇), fixed for the linear tests.
 COUPLED = np.eye(6) + .2 * np.random.default_rng(7).standard_normal((6, 6))
 
@@ -346,7 +343,6 @@ def test_regularization_validated(value):
 def test_regularization_default_blend_and_terms():
     assert GAINS.regularization == DEFAULT_REGULARIZATION
     other = validate_gains(regularization=.1)
-    assert not GAINS.equals(other)
     assert GAINS.blend(other, .5).regularization == pytest.approx((DEFAULT_REGULARIZATION + .1) / 2)
     m0, d0, k_r, tau_r = validate_gains(stiffness=[0.] * 3 + [6.] * 3).joint_terms()
     eps = DEFAULT_REGULARIZATION

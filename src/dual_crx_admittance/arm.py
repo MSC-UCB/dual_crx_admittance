@@ -28,11 +28,10 @@ joint velocities from the offset velocity (never differences). These checks are
 functional, not safety functions; dual_crx_control's motion gate, limiter and the
 controller's DCS remain the protection.
 """
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
-
-from collections import deque
 
 import numpy as np
 
@@ -70,15 +69,15 @@ JOINT_REFERENCE_MAX_STEP = .03                          # rad per joint between 
 DEVIATION_BASE_RAD, DEVIATION_LAG_SEC, DEVIATION_HOLD_SEC = math.radians(2.), .2, .1
 FORCE_WARNING_FRACTION = .75
 RIGID_TOLERANCE = 1e-6
-# Raw flange wrench swinging beyond ±threshold (after a 3 Hz high-pass) 12 times within 1 s:
-# the arm's ~10 Hz structural mode fed back through the admittance. Hardware 2026-12-13:
-# normal guiding stayed at <= 8 swings/s, the two unstable runs reached 19-24.
-OSCILLATION_THRESHOLD = (3., 3., 3., .375, .375, .375)  # N, N·m, in the 3-15 Hz band of the raw flange wrench
+# Oscillation check: the 3-15 Hz part of the raw flange wrench swinging beyond ±threshold 24 times
+# within 2 s is the arm's ~10 Hz structural mode fed back through the admittance. Hardware
+# 2026-12-13: normal guiding stayed at <= 8 swings/s, the two unstable runs reached 19-24.
+OSCILLATION_THRESHOLD = (3., 3., 3., .375, .375, .375)  # N, N·m
 OSCILLATION_BAND_HZ, OSCILLATION_WINDOW_SEC, OSCILLATION_SWINGS = (3., 15.), 2., 24
-# Joint law: the detector watches τ = J_flangeᵀ·W instead. The flange wrench is FANUC's J⁻ᵀ map of
+# Joint law: the check watches τ = J_flangeᵀ·W instead. The flange wrench is FANUC's J⁻ᵀ map of
 # joint torques, so near a singularity it grows ∝ 1/σ while τ does not (hardware 2026-12-14).
-# Thresholds follow the pose: OSCILLATION_THRESHOLD mapped to the joints at the current joints,
-# per joint max_i |∂τ_j/∂W_i|·threshold_i, so it is never stricter than the flange check for a
+# Its thresholds follow the pose: OSCILLATION_THRESHOLD mapped to the joints, per joint
+# max_i |∂τ_j/∂W_i|·threshold_i, so it is never stricter than the flange check for a
 # one-component swing (fixed thresholds from the default pose were too strict elsewhere).
 TARE_WINDOW_SEC, TARE_MIN_SAMPLES = .5, 20
 TARE_LIMIT = (5., 5., 5., 1., 1., 1.)        # N, N·m at the control point, per component; hardware
@@ -552,7 +551,7 @@ class ArmAdmittance:
         self.check_joint_step(q, dt)
         twist = world_twist(pose, command_body_twist(offset, body_twist(reference_pose, reference_world), velocity))
         qdot = _dls(self.model.jacobian(q), twist) if self.sends_velocity() else None
-        if qdot is not None and np.any(np.abs(qdot) > np.minimum(self.model.velocity, MAX_JOINT_VELOCITY)):
+        if qdot is not None and self.too_fast(qdot):
             raise ValueError('joint velocity limit (near a singularity?)')
         wall = self.wall_reason(q, qdot)
         if wall:
@@ -562,9 +561,12 @@ class ArmAdmittance:
             qdot = None if qdot is None else np.zeros(6)
         return Candidate(q, qdot, pose, offset, velocity, gains, now, wall, reference_pose=reference_pose)
 
+    def too_fast(self, qdot):
+        return np.any(np.abs(qdot) > np.minimum(self.model.velocity, MAX_JOINT_VELOCITY))
+
     def check_joint_step(self, q, dt):
         delta = np.abs(q - self.command_q)
-        if np.any(delta > MAX_JOINT_STEP) or np.any(delta / dt > np.minimum(self.model.velocity, MAX_JOINT_VELOCITY)):
+        if np.any(delta > MAX_JOINT_STEP) or self.too_fast(delta / dt):
             raise ValueError('joint target step/velocity limit')
 
     def joint_candidate(self, now, dt, gains, ramp):
@@ -580,7 +582,7 @@ class ArmAdmittance:
         q = q_ref + delta_q
         self.check_joint_step(q, dt)
         qdot = qdot_ref + delta_qdot if self.sends_velocity() else None
-        if qdot is not None and np.any(np.abs(qdot) > np.minimum(self.model.velocity, MAX_JOINT_VELOCITY)):
+        if qdot is not None and self.too_fast(qdot):
             raise ValueError('joint velocity limit (reference too fast?)')
         pose, velocity = self.model.fk(q), jacobian @ delta_qdot
         wall = self.wall_reason(q, qdot)

@@ -25,8 +25,7 @@ REGULARIZATION_RANGE = (.005, .5)
 
 # Default motion limits of the offset (parameters <side>.velocity_limit, ... ; settable while running).
 # Translation 0.25 m/s: the usual reduced speed for hand guiding (ISO 10218).
-VELOCITY_LIMIT = np.array([.25, .25, .25, .5, .5, .5])       # m/s, rad/s per axis
-SPEED_NORM_LIMIT = (.25, .5)                                 # |v|, |w|: the largest axis limit of each block
+VELOCITY_LIMIT = np.array([.25, .25, .25, .5, .5, .5])       # m/s, rad/s per axis; |v|, |w| capped at the largest
 ACCELERATION_LIMIT = np.array([.5, .5, .5, 1., 1., 1.])      # m/s², rad/s²
 # Joint law only: near a singularity a small Cartesian speed can need a large joint speed.
 JOINT_VELOCITY_LIMIT, JOINT_ACCELERATION_LIMIT = .5, 2.      # rad/s, rad/s² per joint offset
@@ -63,10 +62,6 @@ class Gains:
                      mix(self.stiffness, target.stiffness),
                      mix(self.spring_force_limit, target.spring_force_limit),
                      float(mix(self.regularization, target.regularization)))
-
-    def equals(self, other):
-        return (all(np.array_equal(a, b) for a, b in zip(self.as_tuple(), other.as_tuple()))
-                and self.regularization == other.regularization)
 
     def as_tuple(self):
         return self.mass, self.damping, self.stiffness, self.spring_force_limit
@@ -234,17 +229,23 @@ def spring_force(offset, gains):
     return np.clip(gains.stiffness * se3_log(offset), -limit, limit)
 
 
+def substeps(gains, dt):
+    """Number of substeps of one cycle: h · max(D/M, sqrt(K/M)) <= EULER_RATIO_LIMIT."""
+    if not math.isfinite(dt) or not 0 < dt <= DT_MAX_SEC:
+        raise ValueError('invalid integration dt')
+    count = max(1, math.ceil(dt * float(np.max(gains.rate())) / EULER_RATIO_LIMIT))
+    if count > MAX_SUBSTEPS:
+        raise ValueError('integration substep budget exceeded')
+    return count
+
+
 def integrate(offset, velocity, wrench, gains, dt, ramp=1., axes=None, limits=DEFAULT_LIMITS):
     """Advance (T_Δ, Δv) by dt with bounded semi-implicit Euler substeps.
 
     Disabled axes get no force, no spring force and no velocity. `ramp` (0..1) scales
     the external and spring force after enable.
     """
-    if not math.isfinite(dt) or not 0 < dt <= DT_MAX_SEC:
-        raise ValueError('invalid integration dt')
-    count = max(1, math.ceil(dt * float(np.max(gains.rate())) / EULER_RATIO_LIMIT))
-    if count > MAX_SUBSTEPS:
-        raise ValueError('integration substep budget exceeded')
+    count = substeps(gains, dt)
     mask = np.ones(6, dtype=bool) if axes is None else np.asarray(axes, dtype=bool)
     if mask.shape != (6,):
         raise ValueError('expected six axis selections')
@@ -298,11 +299,7 @@ def integrate_joint(delta_q, delta_qdot, wrench, gains, jacobian, error, dt, ram
     after it the change of velocity, are scaled as a whole (direction kept) to the
     Cartesian and joint limits. All six axes are active.
     """
-    if not math.isfinite(dt) or not 0 < dt <= DT_MAX_SEC:
-        raise ValueError('invalid integration dt')
-    count = max(1, math.ceil(dt * float(np.max(gains.rate())) / EULER_RATIO_LIMIT))
-    if count > MAX_SUBSTEPS:
-        raise ValueError('integration substep budget exceeded')
+    count = substeps(gains, dt)
     J = np.asarray(jacobian, dtype=float)
     if J.shape != (6, 6) or not np.isfinite(J).all():
         raise ValueError('expected a finite 6x6 Jacobian')

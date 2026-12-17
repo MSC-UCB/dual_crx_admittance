@@ -5,19 +5,16 @@ import numpy as np
 import pytest
 from conftest import HOME, assert_pose_close
 
+from dual_crx_control.robot.kinematics import CRXKinematics
+
 from dual_crx_admittance.arm import (
-    DEVIATION_HOLD_SEC, ENABLE_RAMP_SEC, FAULT, ArmAdmittance)
+    DEVIATION_HOLD_SEC, ENABLE_JOINT_REFERENCE_TOLERANCE, ENABLE_RAMP_SEC, FAULT, JOINT_REFERENCE_MAX_STEP,
+    OSCILLATION_THRESHOLD, ArmAdmittance, control_jacobian)
 from dual_crx_admittance.frames import inverse, se3_exp, se3_log
-from dual_crx_admittance.law import validate_gains
+from dual_crx_admittance.law import JOINT_VELOCITY_LIMIT, validate_gains
+from dual_crx_admittance.sim_joint import flange_wrench, weakest_push
 
 DT = .01
-
-
-def flange_wrench(arm, control):
-    """Flange wrench that equals `control` at the control point (inverse of wrench_at)."""
-    rotation, r = arm.flange_rotation, arm.flange_offset
-    force = rotation @ np.asarray(control[:3], float)
-    return np.r_[force, rotation @ np.asarray(control[3:], float) + np.cross(r, force)]
 
 
 @pytest.fixture
@@ -51,7 +48,6 @@ def enabled(arm, now=0.):
 
 
 def test_control_point_transform_from_urdf(make_arm, description):
-    from dual_crx_control.robot.kinematics import CRXKinematics
     arm = make_arm()
     flange = CRXKinematics(description, 'left_fanuc_flange').fk(HOME['left'])
     expected = inverse(flange) @ arm.model.fk(HOME['left'])
@@ -320,10 +316,6 @@ def test_force_oscillation_faults_an_enabled_arm_only(make_arm):
 
 
 # ----- joint law ---------------------------------------------------------------------
-from dual_crx_admittance.arm import ENABLE_JOINT_REFERENCE_TOLERANCE, JOINT_REFERENCE_MAX_STEP  # noqa: E402
-from dual_crx_admittance.law import JOINT_VELOCITY_LIMIT  # noqa: E402
-
-
 def near_wrist_singularity(degrees=-2.):
     q = HOME['left'].copy()
     q[4] = math.radians(degrees)
@@ -403,7 +395,6 @@ def test_joint_law_spring_pulls_back(make_arm):
 
 
 def test_joint_law_near_the_wrist_singularity_stays_bounded(description):
-    from dual_crx_admittance.sim_joint import weakest_push
     q = near_wrist_singularity()
     result = weakest_push(description, 'joint', validate_gains(), q)
     assert result['alive'] and result['qdot_peak'] <= JOINT_VELOCITY_LIMIT + 1e-9
@@ -536,8 +527,6 @@ def test_reference_of_the_other_kind_is_ignored_with_a_warning(make_arm):
 
 
 def test_joint_oscillation_thresholds_follow_the_pose(make_arm, description):
-    from dual_crx_control.robot.kinematics import CRXKinematics
-    from dual_crx_admittance.arm import OSCILLATION_THRESHOLD, control_jacobian
     flange = CRXKinematics(description, 'left_fanuc_flange')
     arm = make_arm(law='joint')
     for degrees in ([0., 30., -30., 0., 60., 0.], [-10., 37., -21., 14., 59., -7.], [0., 10., -20., 0., 2., 0.]):
@@ -552,7 +541,6 @@ def test_joint_oscillation_thresholds_follow_the_pose(make_arm, description):
 def test_joint_law_watches_joint_torque(make_arm):
     arm = make_arm(law='joint')
     wrench = flange_wrench(arm, (1., -2., 3., .1, -.2, .3))
-    from dual_crx_admittance.arm import control_jacobian
     expected = control_jacobian(arm.model.jacobian(HOME['left']), arm.model.fk(HOME['left'])).T @ (
         1., -2., 3., .1, -.2, .3)
     np.testing.assert_allclose(arm.wrench_to_torque @ wrench, expected, atol=1e-9)

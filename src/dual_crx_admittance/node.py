@@ -23,7 +23,6 @@ control cycles never interleave.
 """
 from functools import partial
 import json
-import math
 import time
 
 import numpy as np
@@ -219,28 +218,25 @@ class AdmittanceNode(Node):
                 arm.interpolator_command([values[n] for n in JOINT_NAMES[side]], now)
 
     def receive_reference(self, message):
-        now = time.monotonic()
-        try:
-            parsed = parse_pose_reference(message, {s: a.control_frame for s, a in self.arms.items()})
-        except ValueError as exc:
-            self.reference_error = f'reference rejected: {exc}'
-            self.get_logger().warning(self.reference_error, throttle_duration_sec=2.)
-            return
-        self.reference_error = ''
-        for side, (pose, twist) in parsed.items():
-            self.arms[side].reference(pose, twist, now)
+        self.take_reference('reference', 'reference', lambda: parse_pose_reference(
+            message, {s: a.control_frame for s, a in self.arms.items()}))
 
     def receive_joint_reference(self, message):
+        self.take_reference('joint reference', 'joint_reference',
+                            lambda: parse_joint_reference(message, self.active_arms))
+
+    def take_reference(self, label, method, parse):
+        """Parse a reference message and hand each arm its part (ArmAdmittance.<method>)."""
         now = time.monotonic()
         try:
-            parsed = parse_joint_reference(message, self.active_arms)
+            parsed = parse()
         except ValueError as exc:
-            self.reference_error = f'joint reference rejected: {exc}'
+            self.reference_error = f'{label} rejected: {exc}'
             self.get_logger().warning(self.reference_error, throttle_duration_sec=2.)
             return
         self.reference_error = ''
-        for side, (q, qdot) in parsed.items():
-            self.arms[side].joint_reference(q, qdot, now)
+        for side, (value, rate) in parsed.items():
+            getattr(self.arms[side], method)(value, rate, now)
 
     def configure(self, message):
         if self.model_error or message.data == self.description:
