@@ -16,7 +16,7 @@ M, D, K (mass, damping, stiffness) are diagonal. `h` is the integration substep.
 Both share the force input, M, D, K, the limits and the stability bound. Each arm uses
 one, fixed at start (`law`):
 
-| | `cartesian` (default) | `joint` |
+| | `cartesian` | `joint` (default) |
 | --- | --- | --- |
 | State | SE(3) offset `T_Δ`, `Δv` | Joint offset `Δq`, `Δq̇` |
 | Command | `IK(x_ref · T_Δ)` | `q_ref + Δq` (no IK) |

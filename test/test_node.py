@@ -36,7 +36,10 @@ def make_node(description, tmp_path, monkeypatch):
     nodes = []
     rclpy.init(domain_id=191)
 
-    def make(**parameters):
+    def make(law='cartesian', **parameters):
+        """law: both arms' law unless a parameter sets it; None keeps the node's default."""
+        if law is not None:
+            parameters = {'left.law': law, 'right.law': law, **parameters}
         node = AdmittanceNode(parameter_overrides=[Parameter(k, value=v) for k, v in parameters.items()])
         node.timer.cancel()
         node.configure(String(data=description))
@@ -340,6 +343,11 @@ def test_reference_pose_moves_the_command(make_node):
 
 # ----- joint law -----------------------------------------------------------------------
 JOINT_LEFT = {'active_arms': ['left'], 'left.law': 'joint'}
+
+
+def test_default_law_is_joint(make_node):
+    node = make_node(law=None)
+    assert {side: arm.law for side, arm in node.arms.items()} == {'left': 'joint', 'right': 'joint'}
 
 
 def test_law_parameter_is_read_only_and_validated(make_node):

@@ -27,13 +27,13 @@ ros2 launch dual_crx_control dual_arm.launch.py mock:=false rviz:=false input_ra
 Then the admittance node:
 
 ```bash
-ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [law:=joint] [gui:=false] [record:=true]
+ros2 launch dual_crx_admittance admittance.launch.py [active_arms:="[left]"] [law:=cartesian] [gui:=false] [record:=true]
 ```
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `active_arms` | `[left, right]` | Arms to control |
-| `law` | `cartesian` | Control law of both arms ([section 3](#3-choose-the-law)) |
+| `law` | `joint` | Control law of both arms ([section 3](#3-choose-the-law)) |
 | `gui` | `true` | Start the GUI |
 | `record` | `false` | Write a recording ([section 10](#10-recording)) |
 
@@ -96,16 +96,19 @@ takes the mean wrench of the last 0.5 s as bias and removes it until the next en
 
 ## 3. Choose the law
 
-`law:=cartesian` (default) or `law:=joint`, for both arms, fixed until restart
+`law:=joint` (default) or `law:=cartesian`, for both arms, fixed until restart
 (parameter `<side>.law`, read-only). Both use the same M, D, K, limits and contact
 bound. Formulas and differences: [control_law.md](../reference/control_law.md).
 
-| | `cartesian` | `joint` |
+| | `joint` (default) | `cartesian` |
 | --- | --- | --- |
-| Use when | Upstream gives poses; axis locking needed | Upstream gives joints; working near singularities |
-| Reference | `pose_reference` | `joint_reference` |
-| Axes | Any subset | All six (enable refused otherwise) |
-| Singularity | Faults (IK, joint speed) | Keeps working; that direction gets stiffer |
+| Use when | Upstream gives joints; working near singularities | Upstream gives poses; axis locking needed |
+| Reference | `joint_reference` | `pose_reference` |
+| Axes | All six (enable refused otherwise) | Any subset |
+| Singularity | Keeps working; that direction gets stiffer | Faults (IK, joint speed) |
+
+With the default `joint` law a pose reference is ignored (with a warning) and the axis
+checkboxes in the GUI must all stay ticked.
 
 ## 4. Tune
 

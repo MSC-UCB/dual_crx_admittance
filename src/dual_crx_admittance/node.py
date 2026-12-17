@@ -46,7 +46,7 @@ from dual_crx_control.robot.joint_config import (
     LIMITER_STATE_TOPIC, ROBOT_DESCRIPTION_TOPIC, arm_topic, declare_active_arms,
     ordered_feedback)
 
-from dual_crx_admittance.arm import CARTESIAN, FAULT, LAWS, ArmAdmittance
+from dual_crx_admittance.arm import FAULT, JOINT, LAWS, ArmAdmittance
 from dual_crx_admittance.cycle_clock import CycleClock
 from dual_crx_admittance.law import (
     DEFAULT_DAMPING, DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_MASS, DEFAULT_REGULARIZATION,
@@ -105,7 +105,7 @@ class AdmittanceNode(Node):
         self.arms = {}
         for side in self.active_arms:
             frame = self.declare_parameter(f'{side}.control_frame', f'{side}_tcp', read_only).value
-            law = self.declare_parameter(f'{side}.law', CARTESIAN, read_only).value
+            law = self.declare_parameter(f'{side}.law', JOINT, read_only).value
             if law not in LAWS:
                 raise ValueError(f'{side}.law must be one of {list(LAWS)}, got {law!r}')
             arm = ArmAdmittance(side, frame, deadband, filter_hz, 1. / self.control_rate, law, self.tare_on_enable)

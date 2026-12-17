@@ -23,8 +23,8 @@ The virtual mass M, damping D and stiffness K are set at a control point (defaul
 
 | `law:=` | Follows | Use it when |
 | --- | --- | --- |
-| `cartesian` (default) | A pose reference | Upstream gives poses, or single axes must be locked |
-| `joint` | A joint reference | Upstream gives joints, or the arm works near singularities (no IK) |
+| `joint` (default) | A joint reference | Upstream gives joints, or the arm works near singularities (no IK) |
+| `cartesian` | A pose reference | Upstream gives poses, or single axes must be locked |
 
 ## Safety
 

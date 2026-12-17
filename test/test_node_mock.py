@@ -185,7 +185,7 @@ class Harness:
 
 def test_mock_hand_guiding_reference_and_limiter(tmp_path):
     with stack(tmp_path) as (process, log):
-        h = Harness(process, log)
+        h = Harness(process, log, {'left.law': 'cartesian', 'right.law': 'cartesian'})
         node, targets = h.node, h.targets
         try:
             h.ready()
