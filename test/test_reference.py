@@ -6,7 +6,8 @@ from geometry_msgs.msg import Transform, Twist
 from trajectory_msgs.msg import MultiDOFJointTrajectoryPoint
 
 from dual_crx_admittance.frames import se3_exp
-from dual_crx_admittance.reference import make_pose_reference, parse_pose_reference
+from dual_crx_admittance.reference import (
+    make_joint_reference, make_pose_reference, parse_joint_reference, parse_pose_reference)
 
 FRAMES = {'left': 'left_tcp', 'right': 'right_tcp'}
 POSE = se3_exp([.4, .2, .6, .3, -.2, .1])
@@ -48,3 +49,49 @@ def test_rejects_messages_outside_the_contract(change, match):
     # Only the left arm is active: right_tcp is unknown here.
     with pytest.raises(ValueError, match=match):
         parse_pose_reference(broken(change), {'left': 'left_tcp'})
+
+
+# ----- joint reference ---------------------------------------------------------------
+Q = np.radians([1., 2., 3., 4., 5., 6.])
+
+
+def test_joint_round_trip_both_arms_any_order():
+    message = make_joint_reference({'right': -Q, 'left': Q}, {'right': Q / 10, 'left': -Q / 10})
+    parsed = parse_joint_reference(message, ('left', 'right'))
+    np.testing.assert_array_equal(parsed['left'][0], Q)
+    np.testing.assert_array_equal(parsed['right'][1], Q / 10)
+    message.joint_names = list(reversed(message.joint_names))
+    message.points[0].positions = list(reversed(message.points[0].positions))
+    message.points[0].velocities = list(reversed(message.points[0].velocities))
+    np.testing.assert_array_equal(parse_joint_reference(message, ('left', 'right'))['left'][0], Q)
+
+
+def test_joint_positions_only_has_no_velocity():
+    assert parse_joint_reference(make_joint_reference({'left': Q}), ('left',))['left'][1] is None
+
+
+def joint_broken(change, arms=('left',)):
+    message = make_joint_reference({'left': Q}, {'left': Q})
+    change(message)
+    return lambda: parse_joint_reference(message, arms)
+
+
+@pytest.mark.parametrize('change', [
+    lambda m: m.points.append(m.points[0]),
+    lambda m: setattr(m, 'joint_names', m.joint_names[:5]),
+    lambda m: m.joint_names.__setitem__(0, 'left_J2'),
+    lambda m: setattr(m.points[0], 'positions', list(m.points[0].positions[:5])),
+    lambda m: setattr(m.points[0], 'velocities', list(m.points[0].velocities[:5])),
+    lambda m: setattr(m.points[0], 'accelerations', [0.] * 6),
+    lambda m: setattr(m.points[0], 'effort', [0.] * 6),
+    lambda m: m.points[0].positions.__setitem__(2, math.nan),
+    lambda m: m.points[0].velocities.__setitem__(2, math.inf),
+])
+def test_joint_reference_contract(change):
+    with pytest.raises(ValueError):
+        joint_broken(change)()
+
+
+def test_joint_reference_for_an_inactive_arm_rejected():
+    with pytest.raises(ValueError, match='complete'):
+        parse_joint_reference(make_joint_reference({'right': Q}), ('left',))

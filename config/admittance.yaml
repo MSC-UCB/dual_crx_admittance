@@ -1,13 +1,20 @@
-# Admittance node defaults. Axes and gains are in the control point's own axes:
-# [x, y, z, rx, ry, rz]; translation in N, m; rotation in N·m, rad.
-# mass/damping/stiffness/spring_force_limit/axes can be changed while running
-# (ros2 param set, or the GUI); the others need a restart.
+# Admittance node defaults.
+#
+# Six-value lists are [x, y, z, rx, ry, rz] in the control point's own axes:
+# translation in N, m; rotation in N·m, rad.
+#
+# Per arm, changeable while running (ros2 param set; the GUI has the gains and axes):
+#   mass, damping, stiffness, spring_force_limit, joint_regularization, axes,
+#   velocity_limit, acceleration_limit, joint_velocity_limit, joint_acceleration_limit
+# Everything else needs a restart. <side>.law (cartesian | joint) is not set here: it
+# comes from the launch argument law:= and is the same for both arms.
 /**/admittance:
   ros__parameters:
-    control_rate_hz: 100.0          # must equal the control launch's input_rate_hz
+    control_rate_hz: 125.0          # = the controller's force update rate; the control launch needs input_rate_hz:=125.0
     filter_hz: 6.0                  # second-order Butterworth low-pass on the wrench
     deadband: [1.5, 1.5, 1.5, 0.06, 0.06, 0.06]
-    record: false                   # true: runs/<time>_admittance/admittance.csv
+    record: false                   # true: runs/<time>_admittance/ (the launch argument record:= overrides this)
+    tare_on_enable: true            # each enable takes the resting wrench as bias (refused above 5 N / 1 N·m)
     left:
       control_frame: left_tcp
       mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
@@ -15,10 +22,23 @@
       stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]     # 0: hand guiding (no spring)
       spring_force_limit: [12.0, 12.0, 12.0, 1.0, 1.0, 1.0]
       axes: [true, true, true, true, true, true]
-    right:
+      # Motion limits of the offset. |v| and |w| are capped at the largest of their three
+      # axes. Translation 0.25 m/s: the usual reduced speed for hand guiding (ISO 10218).
+      velocity_limit: [0.25, 0.25, 0.25, 0.5, 0.5, 0.5]         # m/s, rad/s
+      acceleration_limit: [0.5, 0.5, 0.5, 1.0, 1.0, 1.0]        # m/s², rad/s²
+      # Joint law only:
+      joint_regularization: 0.02       # ε: M_0, D_0, K_0 = ε × mean rotation M, D, K
+      joint_velocity_limit: 0.5        # rad/s per joint offset; at most 1.0 (the arm faults above)
+      joint_acceleration_limit: 2.0    # rad/s² per joint offset
+    right:                             # same meaning as left
       control_frame: right_tcp
       mass: [20.0, 20.0, 20.0, 3.0, 3.0, 3.0]
       damping: [100.0, 100.0, 100.0, 30.0, 30.0, 30.0]
       stiffness: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
       spring_force_limit: [12.0, 12.0, 12.0, 1.0, 1.0, 1.0]
       axes: [true, true, true, true, true, true]
+      velocity_limit: [0.25, 0.25, 0.25, 0.5, 0.5, 0.5]
+      acceleration_limit: [0.5, 0.5, 0.5, 1.0, 1.0, 1.0]
+      joint_regularization: 0.02
+      joint_velocity_limit: 0.5
+      joint_acceleration_limit: 2.0

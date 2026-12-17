@@ -2,9 +2,10 @@
 
 Model (1 ms steps): a constant hand force pushes the control point along +x into a
 one-sided spring wall (stiffness K_e) at `wall`. The arm reproduces the command after a
-pure delay T. The controller's force estimate updates every 8 ms; the admittance node
-runs every 10 ms with the package's own filter, deadband and law (law.integrate, all
-limits included). x is the only enabled axis.
+pure delay T. The controller's force estimate updates every 8 ms; the simulated
+admittance runs every 10 ms (the real node runs once per force update, every 8 ms) with
+the package's own filter, deadband and law (law.integrate, all limits included). x is
+the only enabled axis.
 
 Linear prediction (no filter, sampling, deadband or limits): the loop
 L(s) = K_e·e^(-sT) / (s·(M·s + D)) loses stability at the K_e where its phase reaches
@@ -17,7 +18,8 @@ import math
 
 import numpy as np
 
-from dual_crx_admittance.law import DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, LowPass, deadband, integrate, validate_gains
+from dual_crx_admittance.law import (
+    DEFAULT_DEADBAND, DEFAULT_FILTER_HZ, DEFAULT_LIMITS, LowPass, deadband, integrate, validate_gains)
 
 X_ONLY = np.array([True, False, False, False, False, False])
 
@@ -74,42 +76,57 @@ def simulate(config):
     return dict(time=np.arange(steps) * config.dt, x=actual, x_cmd=commands, force=force)
 
 
-def oscillation(result, window=3.):
-    """(peak-to-peak [m], direction reversals) of the actual position in the last `window` s."""
-    tail = result['x'][result['time'] >= result['time'][-1] - window]
+def tail_motion(times, positions, window=3.):
+    """(peak-to-peak [m], direction reversals) of a position trace in its last `window` s."""
+    tail = positions[times >= times[-1] - window]
     steps = np.diff(tail)
     signs = np.sign(steps[np.abs(steps) > 1e-9])
     return float(np.ptp(tail)), int(np.count_nonzero(np.diff(signs)))
 
 
-def stable(config, threshold=2e-4):
+def settled(times, positions, threshold=2e-4, window=3.):
     """No sustained oscillation: small, or still converging without reversing (soft walls).
 
     An unstable loop does not diverge here: the law's velocity/acceleration limits turn
     it into a slow limit cycle of several centimetres.
     """
-    amplitude, reversals = oscillation(simulate(config))
+    amplitude, reversals = tail_motion(times, positions, window)
     return amplitude < threshold or reversals == 0
 
 
+def bisect_stiffness(is_stable, low, high, iterations):
+    """Smallest stiffness in [low, high] that is not stable (bisection on a log scale)."""
+    if not is_stable(low):
+        return low
+    if is_stable(high):
+        return high
+    for _ in range(iterations):
+        middle = math.sqrt(low * high)
+        if is_stable(middle):
+            low = middle
+        else:
+            high = middle
+    return math.sqrt(low * high)
+
+
+def oscillation(result, window=3.):
+    """(peak-to-peak [m], direction reversals) of the actual position in the last `window` s."""
+    return tail_motion(result['time'], result['x'], window)
+
+
+def stable(config, threshold=2e-4):
+    result = simulate(config)
+    return settled(result['time'], result['x'], threshold)
+
+
 def critical_stiffness(config, low=None, high=2e5, iterations=14):
-    """Smallest contact stiffness that oscillates (bisection on a log scale).
+    """Smallest contact stiffness that oscillates.
 
     The search starts at K_e = D (wall time constant D/K_e = 1 s), so the response has
     settled within the simulated time.
     """
     low = max(100., config.damping) if low is None else low
-    if not stable(replace(config, contact_stiffness=low)):
-        return low
-    if stable(replace(config, contact_stiffness=high)):
-        return high
-    for _ in range(iterations):
-        middle = math.sqrt(low * high)
-        if stable(replace(config, contact_stiffness=middle)):
-            low = middle
-        else:
-            high = middle
-    return math.sqrt(low * high)
+    return bisect_stiffness(lambda k: stable(replace(config, contact_stiffness=k)), low, high, iterations)
 
 
 def linear_critical_stiffness(mass, damping, delay):
@@ -157,8 +174,9 @@ def main(argv=None):
             file.write(f"{r['delay']},{r['mass']},{r['damping']},{r['simulated']:.1f},{r['linear']:.1f},{r['rule']:.1f}\n")
     lines = ['# Admittance contact stability (offline)', '',
              f'Hand force {args.hand_force:g} N into a one-sided wall; plant = pure delay T; force '
-             f'estimate every 8 ms; second-order {SimConfig().filter_hz:g} Hz filter, 1.5 N deadband, 10 ms control, law limits '
-             '(0.1 m/s, 0.25 m/s²). Critical K_e: smallest wall stiffness that still oscillates '
+             f'estimate every 8 ms; second-order {SimConfig().filter_hz:g} Hz filter, 1.5 N deadband, 10 ms control, '
+             f'law limits ({DEFAULT_LIMITS.velocity[0]:g} m/s, {DEFAULT_LIMITS.acceleration[0]:g} m/s²). '
+             'Critical K_e: smallest wall stiffness that still oscillates '
              '(> 0.2 mm peak-to-peak and reversing) in the last 3 s of 10 s.', '',
              '| T [s] | M [kg] | D [N s/m] | K_e crit, sim [N/m] | linear [N/m] | πD/(2T) [N/m] | sim / linear |',
              '| --- | --- | --- | --- | --- | --- | --- |']
